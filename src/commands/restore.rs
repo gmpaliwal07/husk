@@ -59,17 +59,16 @@ fn restore_file(
     let here = os_detect::detect()?;
 
     println!("{}", Style::stdout().stage("Checking archive ..."));
-    let sections = match format::read_signed_sections(path) {
-        Ok(s) => s,
-        Err(e) => return refuse(EXIT_INTEGRITY, format!("{e:#}")),
-    };
-    check_compat(&sections, &here, force)?;
+    if let Err(e) = format::read_signed_sections(path) {
+        return refuse(EXIT_INTEGRITY, format!("{e:#}"));
+    }
 
     let key = super::verify::resolve_pubkey(pubkey, path)?;
     if pubkey.is_some() {
         confirm_foreign_key(&key)?;
     }
     let sections = verify_integrity(path, &key)?;
+    check_compat(&sections, &here, force)?;
     let manifest: Manifest =
         serde_json::from_slice(&sections.manifest).map_err(anyhow::Error::from)?;
 
@@ -153,6 +152,7 @@ fn verify_integrity(path: &Path, key: &VerifyingKey) -> Result<SignedSections, S
             "{}",
             Style::stdout().field("Integrity", "signature valid, payload hash matches")
         );
+        super::verify::note_unsigned_header(&sections);
         return Ok(sections);
     };
     println!("REFUSED: integrity check failed: {why}");

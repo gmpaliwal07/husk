@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use ed25519_dalek::VerifyingKey;
 
-use crate::archive::format::{self, Verification};
+use crate::archive::format::{self, HeaderCheck, SignedSections, Verification};
 use crate::keys::{self, KeyPaths};
 use crate::ui::Style;
 
@@ -32,6 +32,7 @@ pub fn run(path: &Path, pubkey: Option<&str>) -> Result<ExitCode> {
 
     match failure_reason(&outcome) {
         None => {
+            note_unsigned_header(&parsed);
             println!(
                 "{} signature valid, payload hash matches",
                 style.good("PASS:")
@@ -45,12 +46,26 @@ pub fn run(path: &Path, pubkey: Option<&str>) -> Result<ExitCode> {
     }
 }
 
+pub fn note_unsigned_header(sections: &SignedSections) {
+    if sections.header_check() == HeaderCheck::NotSigned {
+        println!(
+            "{}",
+            Style::stdout().warning(
+                "made by an older husk: its date and system details are not covered by the signature"
+            )
+        );
+    }
+}
+
 /// Why verification failed, or `None` if it passed.
 pub fn failure_reason(outcome: &Verification) -> Option<&'static str> {
     match outcome {
         Verification::Pass => None,
         Verification::SignatureInvalid => {
             Some("signature mismatch (tampered, or wrong public key)")
+        }
+        Verification::HeaderChanged => {
+            Some("the date or system details were changed after signing")
         }
         Verification::PayloadHashMismatch => Some("payload hash mismatch (tampered or corrupted)"),
         Verification::ManifestMalformed => Some("signed manifest is malformed"),

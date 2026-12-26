@@ -2,16 +2,14 @@
 //! Layout, format version 2 (all in one file, in this order):
 //! 1. header    : b"HUSK" + version byte + compact JSON + '\n'   (plaintext)
 //! 2. manifest  : u32 big-endian length N + N bytes of JSON      (plaintext;
-//!    includes `payload_sha256`, the SHA-256 of the payload section)
+//!    includes `payload_sha256` and `header_sha256`, the SHA-256 of those sections)
 //! 3. signature : u32 big-endian length (always 64) + raw Ed25519 signature
 //!    over exactly the N manifest bytes
 //! 4. payload   : age-encrypted stream of a zstd-compressed tar (rest of file)
 //!
-//! The manifest carries the hash of the encrypted payload, so the signature
-//! transitively authenticates the payload too.
-//!
-//! KNOWN LIMITATION: the header is NOT covered by the signature, so tampering
-//! with it can't change what gets decrypted, only whether the compat check passes.
+//! The manifest carries the hashes of the header and the encrypted payload, so the
+//! signature authenticates them too. Backups made before `header_sha256` existed still
+//! open; `SignedSections::header_check` tells them apart.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -53,6 +51,9 @@ pub struct Header {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub payload_sha256: String,
+    /// Absent in backups made by older versions.
+    #[serde(default)]
+    pub header_sha256: Option<String>,
     pub packages: Vec<String>,
     pub repos: Vec<RepoRecord>,
     pub dotfiles: Vec<FileRecord>,
@@ -182,6 +183,7 @@ pub fn write(
     let mut warnings = Vec::new();
     let header_bytes = build_header_bytes(os)?;
     let mut manifest = build_manifest(sel);
+    manifest.header_sha256 = Some(sha256_hex(&header_bytes));
 
     let sibling = |suffix: &str| {
         let mut name = out_path.as_os_str().to_owned();
@@ -369,8 +371,39 @@ pub struct SignedSections {
     pub header: Header,
     pub manifest: Vec<u8>,
     pub signature: [u8; 64],
-    #[allow(dead_code)]
     pub payload_offset: u64,
+    header_sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeaderCheck {
+    Matches,
+    Changed,
+    /// Made by an older version, which did not sign the header.
+    NotSigned,
+}
+
+impl SignedSections {
+    /// Only meaningful once the signature is known to be valid.
+    pub fn header_check(&self) -> HeaderCheck {
+        #[derive(Deserialize)]
+        struct Signed {
+            header_sha256: Option<String>,
+        }
+        match serde_json::from_slice::<Signed>(&self.manifest) {
+            Ok(Signed {
+                header_sha256: None,
+            }) => HeaderCheck::NotSigned,
+            Ok(Signed {
+                header_sha256: Some(h),
+            }) if h == self.header_sha256 => HeaderCheck::Matches,
+            _ => HeaderCheck::Changed,
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::keys::to_hex(&Sha256::digest(bytes))
 }
 
 pub fn read_signed_sections(path: &Path) -> Result<SignedSections> {
@@ -400,6 +433,7 @@ pub fn read_signed_sections(path: &Path) -> Result<SignedSections> {
     }
     offset += n as u64;
     let header: Header = serde_json::from_slice(&line).context("header is not valid JSON")?;
+    let header_sha256 = sha256_hex(&[&magic[..], &line].concat());
 
     let mut read_section = |what: &str, offset: &mut u64| -> Result<Vec<u8>> {
         let mut len = [0u8; 4];
@@ -426,6 +460,7 @@ pub fn read_signed_sections(path: &Path) -> Result<SignedSections> {
         manifest,
         signature,
         payload_offset: offset,
+        header_sha256,
     })
 }
 
@@ -433,6 +468,7 @@ pub fn read_signed_sections(path: &Path) -> Result<SignedSections> {
 pub enum Verification {
     Pass,
     SignatureInvalid,
+    HeaderChanged,
     PayloadHashMismatch,
     ManifestMalformed,
 }
@@ -451,7 +487,7 @@ pub fn signed_by(sections: &SignedSections, key: &VerifyingKey) -> bool {
     key.verify_strict(&sections.manifest, &sig).is_ok()
 }
 
-/// Checks the manifest signature, then that the stored payload matches the signed hash.
+/// Checks the manifest signature, then that the header and payload match the signed hashes.
 /// Never decrypts. Payload hash is only trusted once the signature has passed.
 pub fn verify(path: &Path, key: &VerifyingKey) -> Result<(SignedSections, Verification)> {
     let parsed = read_signed_sections(path)?;
@@ -461,6 +497,9 @@ pub fn verify(path: &Path, key: &VerifyingKey) -> Result<(SignedSections, Verifi
     let Ok(manifest) = serde_json::from_slice::<Manifest>(&parsed.manifest) else {
         return Ok((parsed, Verification::ManifestMalformed));
     };
+    if parsed.header_check() == HeaderCheck::Changed {
+        return Ok((parsed, Verification::HeaderChanged));
+    }
     let actual = hash_file_from(path, parsed.payload_offset)?;
     let outcome = if actual.eq_ignore_ascii_case(&manifest.payload_sha256) {
         Verification::Pass
@@ -493,6 +532,7 @@ fn build_manifest(sel: &Selection) -> Manifest {
     };
     Manifest {
         payload_sha256: String::new(),
+        header_sha256: None,
         packages: sel.packages.clone(),
         repos,
         dotfiles: sel
@@ -640,7 +680,7 @@ impl<W: Write> Archive<W> {
         let root = &repo.path;
         let base = Path::new("repos").join(sanitize_path(root));
 
-        let mut binaries = BTreeSet::new();
+        let mut whole_files = BTreeSet::new();
         for extra in [&["--cached"][..], &[][..]] {
             let mut args = vec![
                 "diff",
@@ -652,35 +692,54 @@ impl<W: Write> Archive<W> {
             ];
             args.extend_from_slice(extra);
             if let Some(out) = git_raw(root, &args) {
-                binaries.extend(binary_paths(&out));
+                whole_files.extend(binary_paths(&out));
             }
         }
 
-        let mut left_out = BTreeSet::new();
-        for extra in [&["--cached"][..], &[][..]] {
+        let changed = |extra: &[&str]| -> BTreeSet<PathBuf> {
             let mut args = vec!["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z"];
             args.extend_from_slice(extra);
-            let names = git_raw(root, &args).unwrap_or_default();
-            left_out.extend(
-                names
-                    .split(|b| *b == 0)
-                    .map(|n| PathBuf::from(OsStr::from_bytes(n)))
-                    .filter(|p| env_left_out.covers(&root.join(p))),
-            );
-        }
-        binaries.retain(|p| !left_out.contains(p));
-
-        let excludes: Vec<String> = binaries
-            .iter()
-            .chain(&left_out)
-            .map(|p| {
-                format!(
-                    ":(exclude,literal){}",
-                    String::from_utf8_lossy(p.as_os_str().as_bytes())
+            git_raw(root, &args)
+                .unwrap_or_default()
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .map(|n| PathBuf::from(OsStr::from_bytes(n)))
+                .collect()
+        };
+        let mut left_out = changed(&["--cached"]);
+        left_out.extend(changed(&[]));
+        left_out.retain(|p| env_left_out.covers(&root.join(p)));
+        // A patch cannot express a conflict, so these are saved whole, markers and all.
+        let conflicts = changed(&["--diff-filter=U"]);
+        // Nor can one patch add a file and delete it again.
+        let staged_then_deleted =
+            &changed(&["--cached", "--diff-filter=A"]) & &changed(&["--diff-filter=D"]);
+        if !conflicts.is_empty() {
+            warnings.push(format!(
+                "{}: unfinished merge: {} saved as they are now, but not the merge itself",
+                short_path(root),
+                plural(
+                    conflicts.len() as u64,
+                    "conflicted file",
+                    "conflicted files"
                 )
-            })
-            .collect();
-        let diff = |extra: &[&str]| {
+            ));
+        }
+        whole_files.extend(conflicts.iter().cloned());
+        whole_files.extend(staged_then_deleted);
+        whole_files.retain(|p| !left_out.contains(p));
+
+        let without = |paths: &mut dyn Iterator<Item = &PathBuf>| -> Vec<String> {
+            paths
+                .map(|p| {
+                    format!(
+                        ":(exclude,literal){}",
+                        String::from_utf8_lossy(p.as_os_str().as_bytes())
+                    )
+                })
+                .collect()
+        };
+        let diff = |extra: &[&str], excludes: &[String]| {
             let mut args = vec![
                 "diff",
                 "--no-ext-diff",
@@ -699,14 +758,25 @@ impl<W: Write> Archive<W> {
             git_raw(root, &args)
         };
         let mut patch = Vec::new();
+        let excludes = without(&mut whole_files.iter().chain(&left_out));
         for extra in [&["--cached"][..], &[][..]] {
-            match diff(extra) {
+            match diff(extra, &excludes) {
                 Some(d) => patch.extend_from_slice(&d),
                 None => warnings.push(format!("{}: git diff failed", root.display())),
             }
         }
         if !patch.is_empty() {
             self.add_bytes(&base.join("diff.patch"), &patch)?;
+        }
+        // The same staged changes once more, for the index alone.
+        let excludes = without(&mut conflicts.iter().chain(&left_out));
+        match diff(&["--cached", "--binary"], &excludes) {
+            Some(staged) if staged.is_empty() => {}
+            Some(staged) => self.add_bytes(&base.join("staged.patch"), &staged)?,
+            None => warnings.push(format!(
+                "{}: which changes were staged was not saved",
+                root.display()
+            )),
         }
 
         match git_raw(
@@ -736,7 +806,7 @@ impl<W: Write> Archive<W> {
         }
 
         let mut deleted = Vec::new();
-        for rel in &binaries {
+        for rel in &whole_files {
             let present = fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir());
             if !present {
                 match rel.to_str() {
@@ -1013,6 +1083,34 @@ mod tests {
             verify(&bad_manifest, &key).unwrap().1,
             Verification::SignatureInvalid
         );
+
+        let mut bad = raw.clone();
+        let at = raw.windows(4).position(|w| w == b"arch").unwrap();
+        bad[at] = b'b';
+        let bad_header = dir.join("bad-header.husk");
+        fs::write(&bad_header, &bad).unwrap();
+        assert_eq!(
+            verify(&bad_header, &key).unwrap().1,
+            Verification::HeaderChanged
+        );
+
+        // As written by versions that did not sign the header.
+        let mut old: serde_json::Value = serde_json::from_slice(&parsed.manifest).unwrap();
+        old.as_object_mut().unwrap().remove("header_sha256");
+        let old = serde_json::to_vec(&old).unwrap();
+        let header_end = raw.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let file = [
+            &raw[..header_end],
+            &length_prefixed(&old),
+            &length_prefixed(&signing.sign(&old).to_bytes()),
+            payload,
+        ]
+        .concat();
+        let old_file = dir.join("old.husk");
+        fs::write(&old_file, file).unwrap();
+        let (sections, outcome) = verify(&old_file, &key).unwrap();
+        assert_eq!(outcome, Verification::Pass);
+        assert_eq!(sections.header_check(), HeaderCheck::NotSigned);
 
         let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
         assert_eq!(

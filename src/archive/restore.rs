@@ -160,6 +160,7 @@ pub struct RepoItem {
     pub target: PathBuf,
     pub exists: bool,
     pub patch: Option<PathBuf>,
+    pub staged: Option<PathBuf>,
     /// `refs.json` and `commits.bundle`; absent in backups made by older versions.
     pub refs: Option<PathBuf>,
     pub bundle: Option<PathBuf>,
@@ -298,6 +299,7 @@ pub fn build_plan(manifest: Manifest, members: Vec<Member>, opts: &Options) -> P
                 target,
                 exists,
                 patch: None,
+                staged: None,
                 refs: None,
                 bundle: None,
                 untracked: vec![],
@@ -493,6 +495,11 @@ fn place_repo_member(
         "diff.patch" if comps.len() == 3 => {
             if let Source::File(p) = m.source {
                 repos[i].patch = Some(p);
+            }
+        }
+        "staged.patch" if comps.len() == 3 => {
+            if let Source::File(p) = m.source {
+                repos[i].staged = Some(p);
             }
         }
         gitwork::REFS_FILE | gitwork::BUNDLE_FILE if comps.len() == 3 => {
@@ -1011,7 +1018,7 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         gitwork::drop_import_refs(target);
     }
 
-    apply_patch(repo, &name, report);
+    let edits_in_place = apply_patch(repo, &name, report);
     if let Some(work) = &work {
         repeat_deletions(target, &work.deleted, &name, report);
     }
@@ -1036,6 +1043,40 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
     }
 
     place_batch(deferred, ts, report);
+    if edits_in_place {
+        restore_staged(repo, &name, report);
+    }
+}
+
+/// Changes only the index, so a problem here never touches a file.
+fn restore_staged(repo: &RepoItem, name: &str, report: &mut Report) {
+    let Some(patch) = repo.staged.as_deref().and_then(Path::to_str) else {
+        return;
+    };
+    let apply = |extra: &[&str]| {
+        let args = [
+            &["apply", "--cached", "--whitespace=nowarn"],
+            extra,
+            &[patch],
+        ]
+        .concat();
+        git(&repo.target, &args)
+    };
+    if git(&repo.target, &["diff", "--cached", "--quiet"]).is_err() {
+        if apply(&["--reverse", "--check"]).is_err() {
+            report.manual(format!(
+                "{name}: other changes are staged here; the backup's staged changes are in your \
+                 files but not staged"
+            ));
+        }
+        return;
+    }
+    match apply(&[]) {
+        Ok(_) => report.ok(format!("repo {name}: staged changes are staged again")),
+        Err(e) => report.manual(format!(
+            "{name}: your edits are restored but could not be staged again: {e:#}"
+        )),
+    }
 }
 
 /// Deletes a file only while it is identical to the committed one, so Git can bring it back.
@@ -1106,9 +1147,12 @@ fn save_beside(from: &Path, target: &Path, suffix: &str, name: &str, report: &mu
     }
 }
 
-/// `git apply` is all-or-nothing; on failure the raw patch is kept for manual use.
-fn apply_patch(repo: &RepoItem, name: &str, report: &mut Report) {
-    let Some(patch) = &repo.patch else { return };
+/// Returns whether the edits are now in the files. `git apply` is all-or-nothing; on failure the
+/// raw patch is kept for manual use.
+fn apply_patch(repo: &RepoItem, name: &str, report: &mut Report) -> bool {
+    let Some(patch) = &repo.patch else {
+        return true;
+    };
     let apply = |extra: &[&str]| {
         run_cmd(
             Command::new("git")
@@ -1120,14 +1164,19 @@ fn apply_patch(repo: &RepoItem, name: &str, report: &mut Report) {
         )
     };
     match apply(&[]) {
-        Ok(_) => report.ok(format!("repo {name}: diff applied")),
+        Ok(_) => {
+            report.ok(format!("repo {name}: diff applied"));
+            true
+        }
         // It can be undone cleanly, so an earlier restore already applied it.
         Err(_) if apply(&["--reverse", "--check"]).is_ok() => {
             report.ok(format!("repo {name}: edits already in place"));
+            true
         }
         Err(e) => {
             report.fail(format!("repo {name}: git apply failed: {e:#}"));
             save_beside(patch, &repo.target, ".husk-unapplied.patch", name, report);
+            false
         }
     }
 }

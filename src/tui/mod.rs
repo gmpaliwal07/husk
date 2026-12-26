@@ -131,7 +131,8 @@ fn newest_backup(folder: &std::path::Path) -> Option<LastBackup> {
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "husk"))
         .filter_map(|p| format::read_signed_sections(&p).ok())
         .map(|s| LastBackup {
-            signed_by_you: trusted.iter().any(|k| format::signed_by(&s, k)),
+            signed_by_you: trusted.iter().any(|k| format::signed_by(&s, k))
+                && s.header_check() != format::HeaderCheck::Changed,
             created: s.header.created_at,
         })
         .max_by(|a, b| a.created.cmp(&b.created))
