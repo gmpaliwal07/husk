@@ -1012,6 +1012,9 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
     }
 
     apply_patch(repo, &name, report);
+    if let Some(work) = &work {
+        repeat_deletions(target, &work.deleted, &name, report);
+    }
 
     for (label, items, backup) in [
         ("untracked", &repo.untracked, !freshly_cloned),
@@ -1033,6 +1036,38 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
     }
 
     place_batch(deferred, ts, report);
+}
+
+/// Deletes a file only while it is identical to the committed one, so Git can bring it back.
+fn repeat_deletions(target: &Path, deleted: &[String], name: &str, report: &mut Report) {
+    let mut done = 0;
+    for rel in deleted {
+        let path = target.join(rel);
+        if fs::symlink_metadata(&path).is_err() {
+            done += 1;
+            continue;
+        }
+        let inside = Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        let check = |args: &[&str]| git(target, &[&["--literal-pathspecs"], args].concat()).is_ok();
+        let committed = inside
+            && check(&["ls-files", "--error-unmatch", "--", rel])
+            && check(&["diff", "--no-ext-diff", "--quiet", "HEAD", "--", rel]);
+        if !committed {
+            report.manual(format!(
+                "{name}: {rel} was deleted on the old machine but is different here; left alone"
+            ));
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => done += 1,
+            Err(e) => report.fail(format!("repo {name}: cannot delete {rel}: {e}")),
+        }
+    }
+    if done > 0 {
+        report.ok(format!("repo {name}: {done} deleted file(s) kept deleted"));
+    }
 }
 
 fn read_git_work(repo: &RepoItem) -> Result<Option<GitWork>> {
@@ -1178,5 +1213,39 @@ mod tests {
         };
         assert_eq!(fs::read_to_string(saved).unwrap(), "old\n");
         assert_eq!(fs::read_to_string(&item.target).unwrap(), "export A=1\n");
+    }
+
+    #[test]
+    fn only_files_git_can_bring_back_are_deleted() {
+        let top = std::env::temp_dir().join(format!("husk-deletions-{}", std::process::id()));
+        let repo = top.join("repo");
+        fs::create_dir_all(repo.join("dir")).unwrap();
+        for f in ["same", "edited", "dir/[x]", "dir/x"] {
+            fs::write(repo.join(f), "old").unwrap();
+        }
+        fs::write(top.join("outside"), "keep").unwrap();
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        git(&repo, &["init", "-q"]).unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &[&id[..], &["commit", "-qm", "c"]].concat()).unwrap();
+        fs::write(repo.join("edited"), "new").unwrap();
+        fs::write(repo.join("untracked"), "mine").unwrap();
+
+        let list = [
+            "same",
+            "edited",
+            "untracked",
+            "dir/[x]",
+            "gone",
+            "../outside",
+        ];
+        let mut report = Report::default();
+        repeat_deletions(&repo, &list.map(String::from), "r", &mut report);
+        assert!(!repo.join("same").exists() && !repo.join("dir/[x]").exists());
+        for kept in ["edited", "untracked", "dir/x", "../outside"] {
+            assert!(repo.join(kept).exists(), "{kept}");
+        }
+        assert!(report.failed.is_empty());
+        fs::remove_dir_all(&top).unwrap();
     }
 }

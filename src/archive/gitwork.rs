@@ -24,6 +24,9 @@ pub struct GitWork {
     pub tags: Vec<NamedRef>,
     /// Newest first, like `git stash list`.
     pub stashes: Vec<Stash>,
+    /// Tracked binary files removed from the working tree; the patch holds only text.
+    #[serde(default)]
+    pub deleted: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

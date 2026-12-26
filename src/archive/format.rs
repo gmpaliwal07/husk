@@ -642,7 +642,14 @@ impl<W: Write> Archive<W> {
 
         let mut binaries = BTreeSet::new();
         for extra in [&["--cached"][..], &[][..]] {
-            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"];
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--numstat",
+                "-z",
+            ];
             args.extend_from_slice(extra);
             if let Some(out) = git_raw(root, &args) {
                 binaries.extend(binary_paths(&out));
@@ -679,6 +686,7 @@ impl<W: Write> Archive<W> {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--no-renames",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
             ];
@@ -727,20 +735,34 @@ impl<W: Write> Archive<W> {
             None => warnings.push(format!("{}: git status failed", root.display())),
         }
 
+        let mut deleted = Vec::new();
         for rel in &binaries {
+            let present = fs::symlink_metadata(root.join(rel)).is_ok_and(|m| !m.is_dir());
+            if !present {
+                match rel.to_str() {
+                    Some(name) => deleted.push(name.to_string()),
+                    None => warnings.push(format!(
+                        "{}: the deletion of {} was not saved: its name is not UTF-8",
+                        root.display(),
+                        rel.display()
+                    )),
+                }
+                continue;
+            }
             self.add_path(
                 &root.join(rel),
                 &base.join("binary_changes").join(rel),
                 warnings,
             )?;
         }
-        self.add_git_work(repo, &base, warnings)
+        self.add_git_work(repo, &base, deleted, warnings)
     }
 
     fn add_git_work(
         &mut self,
         repo: &GitRepoEntry,
         base: &Path,
+        deleted: Vec<String>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
         let tmp = Staging::create()?;
@@ -751,7 +773,8 @@ impl<W: Write> Archive<W> {
             only_branch,
             &tmp.dir,
         ) {
-            Ok((work, bundle)) => {
+            Ok((mut work, bundle)) => {
+                work.deleted = deleted;
                 self.add_bytes(&base.join(gitwork::REFS_FILE), &serde_json::to_vec(&work)?)?;
                 if let Some(bundle) = bundle {
                     self.add_path(&bundle, &base.join(gitwork::BUNDLE_FILE), warnings)?;
