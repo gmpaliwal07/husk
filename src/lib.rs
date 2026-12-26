@@ -6,3 +6,5 @@ pub mod discovery;
 pub mod keys;
 pub mod os_detect;
 pub mod personal;
+pub mod tui;
+pub mod ui;

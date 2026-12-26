@@ -1,55 +1,79 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::builder::styling::{AnsiColor, Styles};
+use clap::{CommandFactory, Parser, Subcommand};
 use husk::commands;
+
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Blue.on_default().bold())
+    .usage(AnsiColor::Blue.on_default().bold())
+    .literal(AnsiColor::Green.on_default().bold());
+
+const EXAMPLES: &str = "\
+Examples:
+  husk                                 open the full-screen interface
+  husk keygen                          create your keys (once)
+  husk backup                          choose what to save, then save it
+  husk verify backup.husk              check a backup without opening it
+  husk restore backup.husk             show the plan, ask, then restore
+  husk restore backup.husk --target-root /tmp/try
+                                       restore into a separate folder";
 
 #[derive(Parser)]
 #[command(
     name = "husk",
     version,
-    about = "recovery backup/restore tool for Linux"
+    about = "Back up a Linux setup to one encrypted file, and restore it",
+    styles = STYLES,
+    after_help = EXAMPLES
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    Ui,
     Init,
     Backup {
-        #[arg(long)]
+        #[arg(long, short)]
         interactive: bool,
         #[arg(long)]
         configure: bool,
-        #[arg(long)]
+        #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
+        #[arg(long, short)]
+        verbose: bool,
     },
-    /// Create or edit ~/.config/husk/backup.toml
+    /// Edit what gets backed up and where
     Configure,
-    /// Restore from a backup at <PATH>
+    /// Restore from a backup, after showing a plan
     Restore {
+        #[arg(value_name = "FILE")]
         path: PathBuf,
         #[arg(long)]
         force: bool,
-        #[arg(long)]
+        #[arg(long, value_name = "DIR")]
         target_root: Option<PathBuf>,
         #[arg(long)]
         skip_packages: bool,
-        #[arg(long)]
+        #[arg(long, value_name = "KEY")]
         pubkey: Option<String>,
     },
-    /// Generate the signing and encryption keypairs in ~/.config/husk
+    /// Create your signing and recovery keys
     Keygen {
         #[arg(long)]
         force: bool,
     },
-    /// Verify a .husk file's manifest signature (does not decrypt)
+    /// Check that a backup is intact and signed
     Verify {
+        #[arg(value_name = "FILE")]
         path: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_name = "KEY")]
         pubkey: Option<String>,
     },
 }
@@ -57,7 +81,19 @@ enum Command {
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
 
-    let code = match cli.command {
+    let Some(command) = cli.command else {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            husk::tui::run()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        eprint!("{}", Cli::command().render_help());
+        return Ok(ExitCode::from(2));
+    };
+    let code = match command {
+        Command::Ui => {
+            husk::tui::run()?;
+            ExitCode::SUCCESS
+        }
         Command::Init => {
             commands::init::run()?;
             ExitCode::SUCCESS
@@ -66,11 +102,13 @@ fn main() -> Result<ExitCode> {
             interactive,
             configure,
             output,
+            verbose,
         } => {
             commands::backup::run(commands::backup::Args {
                 interactive,
                 configure,
                 output,
+                verbose,
             })?;
             ExitCode::SUCCESS
         }

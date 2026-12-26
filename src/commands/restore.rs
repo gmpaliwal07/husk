@@ -2,15 +2,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use dialoguer::Confirm;
 use ed25519_dalek::VerifyingKey;
 
-use crate::apps::str_list;
 use crate::archive::format::{self, Manifest, SignedSections};
-use crate::archive::restore::{self, Options, Plan, Report, Staging, State};
+use crate::archive::restore::{self, Options, Plan, Report, State};
+use crate::archive::staging::Staging;
 use crate::discovery::human_size;
 use crate::keys::{self, KeyPaths};
 use crate::os_detect::{self, OsInfo};
+use crate::ui::{self, Style};
 
 const EXIT_FAILED: u8 = 1;
 const EXIT_INTEGRITY: u8 = 2;
@@ -27,7 +27,7 @@ impl From<anyhow::Error> for Stop {
 }
 
 fn refuse<T>(code: u8, msg: impl std::fmt::Display) -> Result<T, Stop> {
-    println!("REFUSED: {msg}");
+    println!("{} {msg}", Style::stdout().bad("REFUSED:"));
     Err(Stop::Refused(code))
 }
 
@@ -58,14 +58,14 @@ fn restore_file(
 ) -> Result<ExitCode, Stop> {
     let here = os_detect::detect()?;
 
-    println!("[pre-flight]");
+    println!("{}", Style::stdout().stage("Checking archive ..."));
     let sections = match format::read_signed_sections(path) {
         Ok(s) => s,
         Err(e) => return refuse(EXIT_INTEGRITY, format!("{e:#}")),
     };
     check_compat(&sections, &here, force)?;
 
-    let key = super::verify::resolve_pubkey(pubkey)?;
+    let key = super::verify::resolve_pubkey(pubkey, path)?;
     if pubkey.is_some() {
         confirm_foreign_key(&key)?;
     }
@@ -82,19 +82,10 @@ fn restore_file(
         Ok(m) => m,
         Err(e) => return refuse(EXIT_FAILED, format!("{e:#}")),
     };
-    println!(
-        "  decrypted {} payload files to a private staging dir",
-        members.len()
-    );
     let plan = restore::build_plan(manifest, members, opts);
 
     print_plan(&plan, opts);
-    if !Confirm::new()
-        .with_prompt("Apply this restore?")
-        .default(false)
-        .interact()
-        .map_err(anyhow::Error::from)?
-    {
+    if !ui::confirm("Proceed with restore?", false)? {
         println!("Aborted; nothing was written.");
         return Ok(ExitCode::from(EXIT_FAILED));
     }
@@ -110,23 +101,23 @@ fn restore_file(
 
 fn check_compat(sections: &SignedSections, here: &OsInfo, force: bool) -> Result<(), Stop> {
     let backup = &sections.header.os;
-    println!(
-        "  backup  : {} {} ({}) {} [{}], created {}",
-        backup.os_id,
-        backup.os_version,
-        backup.os_family,
-        backup.kernel_arch,
-        backup.package_manager,
-        sections.header.created_at
-    );
-    println!(
-        "  machine : {} {} ({}) {} [{}]",
-        here.os_id, here.os_version, here.os_family, here.kernel_arch, here.package_manager
-    );
+    let style = Style::stdout();
+    let system = |os: &OsInfo| {
+        let name = format!("{} {}", os.os_id, os.os_version);
+        format!(
+            "{} ({}, {})",
+            name.trim_end(),
+            os.kernel_arch,
+            os.package_manager
+        )
+    };
+    println!("{}", style.field("Created", &sections.header.created_at));
+    println!("{}", style.field("Backed up on", &system(backup)));
+    println!("{}", style.field("This machine", &system(here)));
     match restore::check_compat(backup, here, force) {
         Ok(warnings) => {
             for w in warnings {
-                println!("  WARNING: {w}");
+                println!("{}", style.warning(&w));
             }
             Ok(())
         }
@@ -136,21 +127,18 @@ fn check_compat(sections: &SignedSections, here: &OsInfo, force: bool) -> Result
 
 /// `--pubkey` trusts a key that isn't the user's own, so everything restored is only as trustworthy as that key's owner.
 fn confirm_foreign_key(key: &VerifyingKey) -> Result<()> {
-    let is_default = keys::load_signing_key(&KeyPaths::new()?)
-        .is_ok_and(|signing| signing.verifying_key() == *key);
-    if is_default {
+    let own = keys::trusted_signers(&KeyPaths::new()?).unwrap_or_default();
+    if own.contains(key) {
         return Ok(());
     }
-    println!();
-    println!("  ⚠⚠⚠  --pubkey does not match your own signing key.");
-    println!("       signer: {}", keys::to_hex(key.as_bytes()));
-    println!("       Everything this restore writes or installs is only as trustworthy");
-    println!("       as whoever controls that key. If this wasn't deliberate, stop now.");
-    println!();
-    let proceed = Confirm::new()
-        .with_prompt("Continue restoring with this non-default public key?")
-        .default(false)
-        .interact()?;
+    let style = Style::stdout();
+    println!(
+        "{}",
+        style.warning("--pubkey does not match your own signing key")
+    );
+    println!("{}", style.field("Signer", &keys::to_hex(key.as_bytes())));
+    println!("Everything restored is only as trustworthy as whoever controls that key.");
+    let proceed = ui::confirm("Trust this key and continue?", false)?;
     if !proceed {
         bail!("aborted: --pubkey does not match the local default signing key");
     }
@@ -161,7 +149,10 @@ fn confirm_foreign_key(key: &VerifyingKey) -> Result<()> {
 fn verify_integrity(path: &Path, key: &VerifyingKey) -> Result<SignedSections, Stop> {
     let (sections, outcome) = format::verify(path, key)?;
     let Some(why) = super::verify::failure_reason(&outcome) else {
-        println!("  integrity: signature valid, payload hash matches");
+        println!(
+            "{}",
+            Style::stdout().field("Integrity", "signature valid, payload hash matches")
+        );
         return Ok(sections);
     };
     println!("REFUSED: integrity check failed: {why}");
@@ -170,92 +161,99 @@ fn verify_integrity(path: &Path, key: &VerifyingKey) -> Result<SignedSections, S
 }
 
 fn print_plan(plan: &Plan, opts: &Options) {
-    println!("\n[restore plan]");
+    let style = Style::stdout();
+    println!("{}", style.stage("Restore plan"));
     if let Some(r) = &opts.target_root {
-        println!(
-            "  target root : {} (all paths are remapped under it)",
-            r.display()
-        );
+        println!("{}", style.field("Target", &style.path(&ui::short_path(r))));
     }
-    let skipped = if opts.skip_packages || opts.target_root.is_some() {
-        " (will be SKIPPED)"
-    } else {
-        ""
-    };
-    println!(
-        "  packages    : {} to install{skipped}",
-        plan.packages.len()
-    );
-    let count = |cat: &str| plan.files.iter().filter(|f| f.category == cat).count();
-    println!("  dotfiles    : {} file(s) to write", count("dotfile"));
-    println!("  env files   : {} file(s) to write", count("env"));
-    println!(
-        "  compose     : {} file(s) to write (not started)",
-        count("compose")
-    );
-    println!("  repos       : {} to clone/restore", plan.repos.len());
-    print_software(plan);
-    print_personal(plan);
+    println!("\n{}", style.table_head());
 
-    for f in plan
+    let count = |cat: &str| plan.files.iter().filter(|f| f.category == cat).count();
+    let skipped = opts.skip_packages || opts.target_root.is_some();
+    let package_note = match (plan.packages.is_empty(), skipped) {
+        (true, _) => "",
+        (_, true) => "will be skipped",
+        _ => "will be installed",
+    };
+    let apps: Vec<&str> = plan
+        .software
+        .iter()
+        .map(|s| s.record.app.as_str())
+        .collect();
+    let size = |cat: &str| {
+        let files = plan.files.iter().filter(|f| f.category == cat);
+        human_size(files.map(|f| f.size).sum())
+    };
+    for (name, items, size, note) in [
+        ("Packages", plan.packages.len(), String::new(), package_note),
+        ("Dotfiles", count("dotfile"), size("dotfile"), ""),
+        ("Git repos", plan.repos.len(), String::new(), ""),
+        (
+            "Compose files",
+            count("compose"),
+            size("compose"),
+            "containers are not started",
+        ),
+        ("Env files", count("env"), size("env"), ""),
+        (
+            "App settings",
+            apps.len(),
+            String::new(),
+            &ui::first_few(&apps, 3),
+        ),
+    ] {
+        let (size, note) = if items == 0 {
+            ("", "")
+        } else {
+            (size.as_str(), note)
+        };
+        println!("{}", style.row(None, name, items, size, note));
+    }
+    print_personal(plan, style);
+
+    if !plan.repos.is_empty() {
+        println!("\n{}", style.stage("Git repos"));
+        for r in &plan.repos {
+            let how = if r.exists {
+                style.changed("already here, add to it")
+            } else if r.record.remote_url.is_some() {
+                style.good("clone")
+            } else if r.refs.is_some() {
+                style.good("recreate from backup")
+            } else {
+                style.bad("CANNOT be restored")
+            };
+            println!(
+                "    {}  {}  {how}",
+                style.path(&ui::fit(&ui::short_path(&r.target), 32)),
+                style.branch(&ui::fit(ui::branch_label(&r.record.branch), 14))
+            );
+        }
+    }
+
+    let replaced: Vec<_> = plan
         .files
         .iter()
-        .filter(|f| f.category != "personal" && f.state != State::New)
-    {
-        let (tag, note) = match f.state {
-            State::Differs => (
-                "REPLACE",
-                " (existing file will be saved as .husk-backup-<timestamp>)",
-            ),
-            _ => ("same   ", ""),
-        };
-        println!("    {tag} {}{note}", f.target.display());
+        .filter(|f| f.category != "personal" && f.state == State::Differs)
+        .collect();
+    if !replaced.is_empty() {
+        let n = ui::plural(replaced.len() as u64, "existing file", "existing files");
+        println!("\n{}", style.warning(&format!("{n} will be replaced")));
+        for f in replaced {
+            println!("    {}", style.path(&ui::short_path(&f.target)));
+        }
+        println!("Old versions are kept as <name>.husk-backup-<time>.");
     }
-    for r in &plan.repos {
-        let how = if r.exists {
-            "exists, restore in place".to_string()
-        } else if let Some(u) = &r.record.remote_url {
-            format!("clone {u}")
-        } else {
-            "local-only repo: CANNOT be cloned".to_string()
-        };
-        println!(
-            "    repo {}  [{}]  {} untracked, {} binary, patch: {}  -- {how}",
-            r.target.display(),
-            r.record.branch,
-            r.untracked.len(),
-            r.binary.len(),
-            if r.patch.is_some() { "yes" } else { "no" }
-        );
+    if !plan.warnings.is_empty() {
+        println!();
+        for w in &plan.warnings {
+            println!("{}", style.warning(w));
+        }
     }
-    for w in &plan.warnings {
-        println!("  WARNING: {w}");
-    }
+    println!();
 }
 
-fn print_software(plan: &Plan) {
-    if plan.software.is_empty() {
-        return;
-    }
-    println!("  software    : {} app(s)", plan.software.len());
-    for s in &plan.software {
-        let detail = if s.record.app == "vscode" {
-            format!(
-                "{} extension(s), {} file(s)",
-                str_list(&s.record.data, "extensions").len(),
-                s.record.files.len()
-            )
-        } else {
-            format!(
-                "{} file(s)",
-                s.record.files.len() + s.record.generated.len()
-            )
-        };
-        println!("    {}  ({detail})", s.record.app);
-    }
-}
-
-fn print_personal(plan: &Plan) {
+fn print_personal(plan: &Plan, style: Style) {
     let personal: Vec<_> = plan
         .files
         .iter()
@@ -265,47 +263,49 @@ fn print_personal(plan: &Plan) {
         return;
     }
     let total: u64 = personal.iter().map(|f| f.size).sum();
-    let differ = personal
-        .iter()
-        .filter(|f| f.state == State::Differs)
-        .count();
-    let same = personal
-        .iter()
-        .filter(|f| f.state == State::Identical)
-        .count();
-    println!();
-    println!("  PERSONAL FILES (whole-file copies)");
-    println!("    {} file(s), {}", personal.len(), human_size(total));
+    let count = |state: State| personal.iter().filter(|f| f.state == state).count();
     println!(
-        "    {} new, {same} already identical, {differ} would REPLACE an existing different file",
-        personal.len() - differ - same
+        "{}",
+        style.row(
+            None,
+            "Personal files",
+            personal.len(),
+            &human_size(total),
+            ""
+        )
     );
-    if differ > 0 {
-        println!("    (replaced files are first saved as <path>.husk-backup-<timestamp>)");
-    }
     println!(
-        "    staged decrypted copy needs ~{} free in {} (set TMPDIR to use another disk)",
-        human_size(total),
-        std::env::temp_dir().display()
+        "     {} new, {} unchanged, {} replaced (old versions kept)",
+        count(State::New),
+        count(State::Identical),
+        count(State::Differs)
     );
-    println!();
 }
 
 fn print_report(report: &Report) {
-    println!("\n==== restore report ====");
-    println!("succeeded : {}", report.ok.len());
-    println!("failed    : {}", report.failed.len());
+    let style = Style::stdout();
+    let done = if report.failed.is_empty() {
+        "Restore complete"
+    } else {
+        "Restore finished with errors"
+    };
+    println!("\n{}", style.stage(done));
+    println!("{}", style.field("Succeeded", &report.ok.len().to_string()));
+    println!(
+        "{}",
+        style.field("Failed", &report.failed.len().to_string())
+    );
     for f in &report.failed {
-        println!("  - {f}");
+        println!("{} {f}", style.bad("error:"));
     }
     if !report.manual.is_empty() {
-        println!("needs manual follow-up:");
+        println!("\n{}", style.stage("Left for you to do"));
         for m in &report.manual {
-            println!("  - {m}");
+            println!("  {m}");
         }
     }
     if !report.compose_commands.is_empty() {
-        println!("docker compose files restored but NOT started (husk never auto-starts containers). To start:");
+        println!("\n{}", style.stage("Start containers when ready"));
         for c in &report.compose_commands {
             println!("  {c}");
         }

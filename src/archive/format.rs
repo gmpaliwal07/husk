@@ -28,9 +28,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+use crate::archive::gitwork;
+use crate::archive::staging::Staging;
 use crate::config::Excludes;
 use crate::discovery::{self, git_raw, is_skipped, DotfileEntry, FileEntry, GitRepoEntry};
 use crate::os_detect::OsInfo;
+use crate::ui::{short_path, Progress};
 
 pub const MAGIC: &[u8; 4] = b"HUSK";
 pub const FORMAT_VERSION: u8 = 2;
@@ -100,11 +103,31 @@ pub struct Selection {
     pub repos: Vec<GitRepoEntry>,
     pub compose_files: Vec<PathBuf>,
     pub env_files: Vec<FileEntry>,
+    pub env_left_out: EnvLeftOut,
     pub excludes: Excludes,
     pub personal: Vec<PersonalFile>,
     pub software: Vec<crate::apps::AppConfigEntry>,
 }
 
+#[derive(Debug, Default)]
+pub enum EnvLeftOut {
+    #[default]
+    None,
+    These(Vec<PathBuf>),
+    All,
+}
+
+impl EnvLeftOut {
+    fn covers(&self, path: &Path) -> bool {
+        match self {
+            EnvLeftOut::None => false,
+            EnvLeftOut::These(paths) => paths.iter().any(|p| p == path),
+            EnvLeftOut::All => path
+                .file_name()
+                .is_some_and(|n| discovery::is_env_file(&n.to_string_lossy())),
+        }
+    }
+}
 pub struct WriteReport {
     pub total_bytes: u64,
     pub header_bytes: u64,
@@ -156,7 +179,7 @@ pub fn write(
 ) -> Result<WriteReport> {
     let mut warnings = Vec::new();
     let header_bytes = build_header_bytes(os)?;
-    let mut manifest = build_manifest(sel, &mut warnings);
+    let mut manifest = build_manifest(sel);
 
     let sibling = |suffix: &str| {
         let mut name = out_path.as_os_str().to_owned();
@@ -421,12 +444,16 @@ fn hash_file_from(path: &Path, offset: u64) -> Result<String> {
     Ok(crate::keys::to_hex(&hasher.finalize()))
 }
 
+pub fn signed_by(sections: &SignedSections, key: &VerifyingKey) -> bool {
+    let sig = ed25519_dalek::Signature::from_bytes(&sections.signature);
+    key.verify_strict(&sections.manifest, &sig).is_ok()
+}
+
 /// Checks the manifest signature, then that the stored payload matches the signed hash.
 /// Never decrypts. Payload hash is only trusted once the signature has passed.
 pub fn verify(path: &Path, key: &VerifyingKey) -> Result<(SignedSections, Verification)> {
     let parsed = read_signed_sections(path)?;
-    let sig = ed25519_dalek::Signature::from_bytes(&parsed.signature);
-    if key.verify_strict(&parsed.manifest, &sig).is_err() {
+    if !signed_by(&parsed, key) {
         return Ok((parsed, Verification::SignatureInvalid));
     }
     let Ok(manifest) = serde_json::from_slice::<Manifest>(&parsed.manifest) else {
@@ -441,7 +468,7 @@ pub fn verify(path: &Path, key: &VerifyingKey) -> Result<(SignedSections, Verifi
     Ok((parsed, outcome))
 }
 
-fn build_manifest(sel: &Selection, warnings: &mut Vec<String>) -> Manifest {
+fn build_manifest(sel: &Selection) -> Manifest {
     let repos = sel
         .repos
         .iter()
@@ -449,12 +476,6 @@ fn build_manifest(sel: &Selection, warnings: &mut Vec<String>) -> Manifest {
             let base_commit_sha = git_raw(&r.path, &["rev-parse", "--verify", "-q", "HEAD"])
                 .map(|b| String::from_utf8_lossy(&b).trim().to_string())
                 .filter(|s| !s.is_empty());
-            if base_commit_sha.is_none() {
-                warnings.push(format!(
-                    "{}: no HEAD commit (unborn branch?)",
-                    r.path.display()
-                ));
-            }
             RepoRecord {
                 path: r.path.clone(),
                 remote_url: r.remote_url.clone(),
@@ -591,6 +612,7 @@ impl<W: Write> Archive<W> {
         &mut self,
         repo: &GitRepoEntry,
         skip: &Excludes,
+        env_left_out: &EnvLeftOut,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
         let root = &repo.path;
@@ -605,8 +627,23 @@ impl<W: Write> Archive<W> {
             }
         }
 
+        let mut left_out = BTreeSet::new();
+        for extra in [&["--cached"][..], &[][..]] {
+            let mut args = vec!["diff", "--no-ext-diff", "--name-only", "--no-renames", "-z"];
+            args.extend_from_slice(extra);
+            let names = git_raw(root, &args).unwrap_or_default();
+            left_out.extend(
+                names
+                    .split(|b| *b == 0)
+                    .map(|n| PathBuf::from(OsStr::from_bytes(n)))
+                    .filter(|p| env_left_out.covers(&root.join(p))),
+            );
+        }
+        binaries.retain(|p| !left_out.contains(p));
+
         let excludes: Vec<String> = binaries
             .iter()
+            .chain(&left_out)
             .map(|p| {
                 format!(
                     ":(exclude,literal){}",
@@ -654,7 +691,8 @@ impl<W: Write> Archive<W> {
         ) {
             Some(status) => {
                 for rel in discovery::untracked_paths(&status) {
-                    if skip.matches(&rel, &root.join(&rel)) {
+                    let full = root.join(&rel);
+                    if skip.matches(&rel, &full) || env_left_out.covers(&full) {
                         continue;
                     }
                     self.add_path(
@@ -673,6 +711,34 @@ impl<W: Write> Archive<W> {
                 &base.join("binary_changes").join(rel),
                 warnings,
             )?;
+        }
+        self.add_git_work(repo, &base, warnings)
+    }
+
+    fn add_git_work(
+        &mut self,
+        repo: &GitRepoEntry,
+        base: &Path,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        let tmp = Staging::create()?;
+        let only_branch = repo.worktree_of.as_ref().map(|_| repo.branch.as_str());
+        match gitwork::capture(
+            &repo.path,
+            repo.remote_name.as_deref(),
+            only_branch,
+            &tmp.dir,
+        ) {
+            Ok((work, bundle)) => {
+                self.add_bytes(&base.join(gitwork::REFS_FILE), &serde_json::to_vec(&work)?)?;
+                if let Some(bundle) = bundle {
+                    self.add_path(&bundle, &base.join(gitwork::BUNDLE_FILE), warnings)?;
+                }
+            }
+            Err(e) => warnings.push(format!(
+                "{}: local commits, branches and stashes were NOT saved: {e:#}",
+                repo.path.display()
+            )),
         }
         Ok(())
     }
@@ -700,22 +766,35 @@ impl<W: Write> Archive<W> {
     }
 
     fn add_selection(&mut self, sel: &Selection, warnings: &mut Vec<String>) -> Result<()> {
+        let total = sel.repos.len()
+            + sel.dotfiles.len()
+            + sel.env_files.len()
+            + sel.compose_files.len()
+            + sel.software.len()
+            + sel.personal.len();
+        let mut progress = Progress::new(total);
         for repo in &sel.repos {
-            self.add_repo(repo, &sel.excludes, warnings)?;
+            progress.step(&short_path(&repo.path));
+            self.add_repo(repo, &sel.excludes, &sel.env_left_out, warnings)?;
         }
         for d in &sel.dotfiles {
+            progress.step(&short_path(&d.path));
             self.add_tree(&d.path, Path::new("dotfiles"), warnings)?;
         }
         for f in &sel.env_files {
+            progress.step(&short_path(&f.path));
             self.add_tree(&f.path, Path::new("env"), warnings)?;
         }
         for c in &sel.compose_files {
+            progress.step(&short_path(c));
             self.add_tree(c, Path::new("compose"), warnings)?;
         }
         for entry in &sel.software {
+            progress.step(&entry.app);
             self.add_software_entry(entry, warnings)?;
         }
         for p in &sel.personal {
+            progress.step(&short_path(&p.folder.join(&p.rel)));
             self.add_personal_file(p, warnings)?;
         }
         Ok(())
@@ -788,6 +867,7 @@ mod tests {
             repos: vec![],
             compose_files: vec![],
             env_files: vec![],
+            env_left_out: EnvLeftOut::None,
             excludes: Excludes::default(),
             personal: vec![PersonalFile {
                 folder: dir.clone(),

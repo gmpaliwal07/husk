@@ -3,21 +3,20 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use dialoguer::{Confirm, Input, MultiSelect};
 
-use crate::archive::format::{self, Selection};
-use crate::config::{self, Categories, Config, Resolved, CATEGORY_NAMES};
+use crate::archive::format::{self, EnvLeftOut, Selection};
+use crate::config::{self, Categories, Config, Resolved};
 use crate::discovery::{self, human_size, AssetCatalog, DiscoveryOptions};
 use crate::keys::{self, KeyPaths};
 use crate::os_detect::{self, OsInfo};
 use crate::personal::{self, FolderScan};
-
-const WARN: &str = "[warn]";
+use crate::ui::{self, Style};
 
 pub struct Args {
     pub interactive: bool,
     pub configure: bool,
     pub output: Option<PathBuf>,
+    pub verbose: bool,
 }
 
 pub fn home_dir() -> Result<PathBuf> {
@@ -52,14 +51,18 @@ pub fn run(args: Args) -> Result<()> {
     check_can_prompt(&cfg, interactive, first_run)?;
 
     let catalog = discover(&resolved, &cfg, &os, &home, interactive)?;
-    print_summary(&catalog, cfg.behavior.warn_on_duplicate_clones);
-    print_software(&catalog.software, &cfg);
+    let included = if first_run {
+        [true; 6]
+    } else {
+        cfg.categories.to_array()
+    };
+    print_overview(&catalog, &cfg, included, args.verbose);
 
     let mut personal = plan_personal(&cfg, &resolved);
-    let chosen = choose_categories(&catalog, &cfg, interactive, first_run)?;
+    let chosen = choose_categories(&catalog, included, interactive)?;
 
     let software = if chosen[5] {
-        capture_software(&catalog.software, &cfg)
+        capture_software(&catalog.software, &|id| cfg.software_enabled(id))
     } else {
         Vec::new()
     };
@@ -89,6 +92,11 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             Vec::new()
         },
+        env_left_out: if chosen[4] {
+            EnvLeftOut::None
+        } else {
+            EnvLeftOut::All
+        },
         excludes: resolved.excludes.clone(),
         personal: Vec::new(),
         software,
@@ -108,6 +116,7 @@ pub fn run(args: Args) -> Result<()> {
     confirm_write(&out_path, &cfg, interactive)?;
     config::ensure_parent(&out_path)?;
 
+    eprintln!("{}", Style::stderr().stage("Saving ..."));
     let report = format::write(&out_path, &os, &selection, &signing_key, &recipient)?;
     print_report(&out_path, &report);
 
@@ -116,7 +125,7 @@ pub fn run(args: Args) -> Result<()> {
     }
     if personal.include {
         eprintln!(
-            "  personal files: {} files, {} (whole-file copies)",
+            "  Personal files: {} files, {}",
             selection.personal.len(),
             human_size(selection.personal.iter().map(|p| p.size_bytes).sum())
         );
@@ -130,6 +139,40 @@ pub fn run(args: Args) -> Result<()> {
         Some(msg) => bail!("{msg}"),
         None => Ok(()),
     }
+}
+
+pub fn run_picked(catalog: AssetCatalog, env_left_out: Vec<PathBuf>) -> Result<()> {
+    let os = os_detect::detect()?;
+    let key_paths = KeyPaths::new()?;
+    let signing_key = keys::load_signing_key(&key_paths)?;
+    let recipient = keys::load_recipient(&key_paths)?;
+    let home = home_dir()?;
+    let cfg = Config::load()?.unwrap_or_default();
+    let resolved = cfg.resolve(&home)?;
+
+    let input = ui::ask("Save backup as", "./backup.husk")?;
+    let out_path = config::expand_tilde(&input, &home);
+    confirm_write(&out_path, &cfg, true)?;
+    config::ensure_parent(&out_path)?;
+
+    eprintln!("{}", Style::stderr().stage("Saving ..."));
+    let selection = Selection {
+        packages: catalog.packages.packages,
+        dotfiles: catalog.dotfiles,
+        repos: catalog.git_repos,
+        compose_files: catalog.docker_compose,
+        env_files: catalog.env_files,
+        env_left_out: EnvLeftOut::These(env_left_out),
+        excludes: resolved.excludes.clone(),
+        personal: Vec::new(),
+        software: capture_software(&catalog.software, &|_| true),
+    };
+    let report = format::write(&out_path, &os, &selection, &signing_key, &recipient)?;
+    print_report(&out_path, &report);
+    if cfg.personal_files.enabled {
+        eprintln!("Personal folders are not in this backup. `husk backup` includes them.");
+    }
+    Ok(())
 }
 
 fn check_can_prompt(cfg: &Config, interactive: bool, first_run: bool) -> Result<()> {
@@ -165,8 +208,11 @@ fn plan_personal(cfg: &Config, resolved: &Resolved) -> PersonalPlan {
                 scans.push(personal::scan_folder(folder, &resolved.personal_excludes));
             } else {
                 eprintln!(
-                    "{WARN} personal folder {} does not exist; skipped",
-                    folder.display()
+                    "  {}",
+                    Style::stderr().warning(&format!(
+                        "personal folder {} does not exist; skipped",
+                        ui::short_path(folder)
+                    ))
                 );
             }
         }
@@ -184,7 +230,7 @@ fn plan_personal(cfg: &Config, resolved: &Resolved) -> PersonalPlan {
             human_size(totals.bytes),
             human_size(ceiling)
         );
-        eprintln!("{WARN} {msg}");
+        eprintln!("  {}", Style::stderr().warning(&msg));
         error = Some(msg);
     }
     PersonalPlan {
@@ -197,34 +243,25 @@ fn plan_personal(cfg: &Config, resolved: &Resolved) -> PersonalPlan {
 
 fn choose_categories(
     catalog: &AssetCatalog,
-    cfg: &Config,
+    included: [bool; 6],
     interactive: bool,
-    first_run: bool,
 ) -> Result<[bool; 6]> {
-    let saved = cfg.categories.to_array();
     if interactive {
-        return select_categories(catalog, if first_run { [true; 6] } else { saved });
+        select_categories(catalog, included)
+    } else {
+        Ok(included)
     }
-    let names: Vec<&str> = CATEGORY_NAMES
-        .iter()
-        .zip(saved)
-        .filter(|(_, on)| *on)
-        .map(|(n, _)| *n)
-        .collect();
-    eprintln!("Using saved config; categories: {}", names.join(", "));
-    Ok(saved)
 }
 
 fn confirm_personal(totals: &personal::Capped) -> Result<bool> {
-    eprintln!(
-        "\n{WARN}{WARN}{WARN}  This backup will include {} of PERSONAL FILES ({} files).",
-        human_size(totals.bytes),
-        totals.files
-    );
-    let include = Confirm::new()
-        .with_prompt("Include personal files in this backup? (No = back up everything else only)")
-        .default(false)
-        .interact()?;
+    let include = ui::confirm(
+        &format!(
+            "Include personal files ({} files, {})?",
+            totals.files,
+            human_size(totals.bytes)
+        ),
+        false,
+    )?;
     if !include {
         eprintln!("Personal files left out of this run.");
     }
@@ -242,10 +279,7 @@ fn pick_output(
         return Ok((config::expand_tilde(&p.to_string_lossy(), home), false));
     }
     if first_run {
-        let input: String = Input::new()
-            .with_prompt("Output path")
-            .default("./backup.husk".to_string())
-            .interact_text()?;
+        let input = ui::ask("Save backup as", "./backup.husk")?;
         return Ok((config::expand_tilde(&input, home), false));
     }
     // Never overwrite an earlier backup: if this second is taken, use the next free one.
@@ -261,13 +295,10 @@ fn pick_output(
 fn confirm_write(out_path: &Path, cfg: &Config, interactive: bool) -> Result<()> {
     let unattended = cfg.behavior.auto_confirm && !interactive;
     if !interactive && !cfg.behavior.auto_confirm {
-        let go = Confirm::new()
-            .with_prompt(format!(
-                "Create {} with the plan above?",
-                out_path.display()
-            ))
-            .default(false)
-            .interact()?;
+        let go = ui::confirm(
+            &format!("Write backup to {}?", ui::short_path(out_path)),
+            true,
+        )?;
         if !go {
             bail!("aborted; nothing was written");
         }
@@ -279,10 +310,8 @@ fn confirm_write(out_path: &Path, cfg: &Config, interactive: bool) -> Result<()>
         eprintln!("Overwriting existing {} (auto_confirm)", out_path.display());
         return Ok(());
     }
-    let overwrite = Confirm::new()
-        .with_prompt(format!("{} exists. Overwrite?", out_path.display()))
-        .default(false)
-        .interact()?;
+    let question = format!("{} exists. Overwrite it?", ui::short_path(out_path));
+    let overwrite = ui::confirm(&question, false)?;
     if !overwrite {
         bail!("not overwriting {}", out_path.display());
     }
@@ -290,20 +319,32 @@ fn confirm_write(out_path: &Path, cfg: &Config, interactive: bool) -> Result<()>
 }
 
 fn print_report(out_path: &Path, report: &format::WriteReport) {
-    eprintln!("\n== Wrote {} ==", out_path.display());
-    eprintln!("  total on disk : {}", human_size(report.total_bytes));
-    eprintln!("  header        : {}", human_size(report.header_bytes));
-    eprintln!("  manifest      : {}", human_size(report.manifest_bytes));
-    eprintln!("  signature     : {}", human_size(report.signature_bytes));
-    eprintln!(
-        "  payload       : {} ({} tar members, {} uncompressed)",
-        human_size(report.payload_bytes),
-        report.members,
-        human_size(report.uncompressed_bytes)
-    );
+    let style = Style::stderr();
     for w in &report.warnings {
-        eprintln!("  {WARN} {w}");
+        eprintln!("{}", style.warning(w));
     }
+    let done = match report.warnings.len() as u64 {
+        0 => "Backup complete".to_string(),
+        n => format!(
+            "Backup written, with {}",
+            ui::plural(n, "warning", "warnings")
+        ),
+    };
+    let path = ui::short_path(out_path);
+    eprintln!("{}", style.stage(&done));
+    eprintln!("{}", style.field("File", &style.path(&path)));
+    eprintln!(
+        "{}",
+        style.field("Size", &style.good(&human_size(report.total_bytes)))
+    );
+    eprintln!(
+        "{}",
+        style.field("Files inside", &report.members.to_string())
+    );
+    eprintln!(
+        "{}",
+        style.field("Check it with", &format!("husk verify {path}"))
+    );
 }
 
 /// A prune failure only warns: the new backup is already safely written.
@@ -314,15 +355,15 @@ fn prune_old(resolved: &Resolved, keep: u32) {
                 eprintln!("  pruned old backup {}", p.display());
             }
         }
-        Err(e) => eprintln!("  {WARN} could not prune old backups: {e:#}"),
+        Err(e) => eprintln!(
+            "  {}",
+            Style::stderr().warning(&format!("could not prune old backups: {e:#}"))
+        ),
     }
 }
 
 fn offer_save_config(chosen: [bool; 6]) -> Result<()> {
-    let save = Confirm::new()
-        .with_prompt("Save these choices as your default config?")
-        .default(true)
-        .interact()?;
+    let save = ui::confirm("Remember these choices for next time?", true)?;
     if save {
         let cfg = Config {
             categories: Categories::from_array(chosen),
@@ -342,6 +383,7 @@ pub fn discover(
     home: &Path,
     interactive: bool,
 ) -> Result<AssetCatalog> {
+    let style = Style::stderr();
     let mut roots = discovery::dev_roots(home);
     for extra in &resolved.extra_scan_roots {
         if extra.is_dir() {
@@ -350,8 +392,11 @@ pub fn discover(
             }
         } else {
             eprintln!(
-                "{WARN} extra_scan_roots entry {} is not a directory; skipped",
-                extra.display()
+                "{}",
+                style.warning(&format!(
+                    "extra_scan_roots entry {} is not a directory; skipped",
+                    ui::short_path(extra)
+                ))
             );
         }
     }
@@ -361,26 +406,22 @@ pub fn discover(
                 "None of the common dev directories exist under {}.",
                 home.display()
             );
-            let input: String = Input::new()
-                .with_prompt("Path to scan for repos, compose files and .env files")
-                .interact_text()?;
+            let input = ui::ask("Folder to scan for projects", "")?;
             let path = config::expand_tilde(&input, home);
             if !path.is_dir() {
                 bail!("{} is not a directory", path.display());
             }
             roots.push(path);
         } else {
-            eprintln!("{WARN} no dev directories found to scan (only $HOME depth 1 is checked)");
+            eprintln!("No common dev directories found; checking repositories in ~ only.");
         }
     }
 
+    let mut scanned = vec!["~".to_string()];
+    scanned.extend(roots.iter().map(|r| ui::short_path(r)));
     eprintln!(
-        "Scanning {} ...",
-        roots
-            .iter()
-            .map(|r| r.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        "{}",
+        style.stage(&format!("Scanning {} ...", scanned.join(", ")))
     );
     let opts = DiscoveryOptions {
         exclude_repos: resolved.exclude_repos.clone(),
@@ -391,44 +432,47 @@ pub fn discover(
     Ok(discovery::discover_assets(home, os, &roots, &opts))
 }
 
+const CATEGORY_LABELS: [&str; 6] = [
+    "Packages",
+    "Dotfiles",
+    "Git repos",
+    "Compose files",
+    "Env files",
+    "App settings",
+];
+
+fn category_counts(c: &AssetCatalog) -> [usize; 6] {
+    [
+        c.packages.explicit_count,
+        c.dotfiles.len(),
+        c.git_repos.len(),
+        c.docker_compose.len(),
+        c.env_files.len(),
+        c.software.len(),
+    ]
+}
+
 pub fn select_categories(catalog: &AssetCatalog, defaults: [bool; 6]) -> Result<[bool; 6]> {
-    let dirty = catalog
-        .git_repos
-        .iter()
-        .filter(|r| r.has_uncommitted_changes)
-        .count();
-    let git_label = if dirty > 0 {
-        format!("Git repos ({} {WARN} with uncommitted changes)", dirty)
-    } else {
-        "Git repos".to_string()
-    };
-    let labels = [
-        format!("Packages ({} explicit)", catalog.packages.explicit_count),
-        format!("Dotfiles ({})", catalog.dotfiles.len()),
-        format!("{git_label} [{}]", catalog.git_repos.len()),
-        format!("Docker compose files ({})", catalog.docker_compose.len()),
-        format!("Env files ({})", catalog.env_files.len()),
-        format!(
-            "Software config ({} app(s): {})",
-            catalog.software.len(),
-            if catalog.software.is_empty() {
-                "none found".to_string()
-            } else {
-                catalog
-                    .software
-                    .iter()
-                    .map(|s| s.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        ),
-    ];
-    let chosen = MultiSelect::new()
-        .with_prompt("Select categories to include (space to toggle, enter to confirm)")
-        .items(&labels)
-        .defaults(&defaults)
-        .interact()?;
-    Ok(to_flags(chosen))
+    let offered = offered_categories(category_counts(catalog));
+    if offered.is_empty() {
+        return Ok(defaults);
+    }
+    let ticked: Vec<bool> = offered.iter().map(|&i| defaults[i]).collect();
+    let chosen = ui::pick("Include", &ticked)?;
+    Ok(merge_choice(defaults, &offered, &chosen))
+}
+
+fn offered_categories(counts: [usize; 6]) -> Vec<usize> {
+    (0..counts.len()).filter(|&i| counts[i] > 0).collect()
+}
+
+/// Categories that were not offered keep their setting, so a saved config does not turn off something merely because there was none of it today.
+fn merge_choice(defaults: [bool; 6], offered: &[usize], chosen: &[bool]) -> [bool; 6] {
+    let mut flags = defaults;
+    for (&category, &on) in offered.iter().zip(chosen) {
+        flags[category] = on;
+    }
+    flags
 }
 
 pub fn to_flags(chosen: Vec<usize>) -> [bool; 6] {
@@ -439,30 +483,14 @@ pub fn to_flags(chosen: Vec<usize>) -> [bool; 6] {
     flags
 }
 
-pub fn print_software(found: &[crate::apps::SoftwareFound], cfg: &Config) {
-    eprintln!("== SOFTWARE CONFIG ==");
-    if found.is_empty() {
-        eprintln!("  (no supported apps found)");
-    }
-    for f in found {
-        let on = cfg.software_enabled(&f.id);
-        eprintln!("  [{}] {:<15} {}", if on { "x" } else { " " }, f.id, f.name);
-    }
-    for k in cfg.unknown_software_keys() {
-        eprintln!("  {WARN} [software] key {k:?} matches no known app handler (typo?)");
-    }
-    eprintln!();
-}
-
 /// Capture each enabled app; a failing handler is reported and skipped.
 fn capture_software(
     found: &[crate::apps::SoftwareFound],
-    cfg: &Config,
+    enabled: &dyn Fn(&str) -> bool,
 ) -> Vec<crate::apps::AppConfigEntry> {
     let mut out = Vec::new();
     for f in found {
-        if !cfg.software_enabled(&f.id) {
-            eprintln!("  software {}: disabled in [software], skipped", f.id);
+        if !enabled(&f.id) {
             continue;
         }
         let Some(handler) = crate::apps::find(&f.id) else {
@@ -470,116 +498,264 @@ fn capture_software(
         };
         match handler.capture() {
             Ok(entry) => out.push(entry),
-            Err(e) => eprintln!("  {WARN} software {}: capture failed: {e:#}", f.id),
+            Err(e) => eprintln!(
+                "  {}",
+                Style::stderr().warning(&format!("{} settings NOT saved: {e:#}", f.name))
+            ),
         }
     }
     out
 }
 
-pub fn print_personal(scans: &[FolderScan], max_file_bytes: u64, ceiling: u64) {
-    eprintln!("== PERSONAL FILES (opt-in, whole-file copy) ==");
+fn print_personal(scans: &[FolderScan], max_file_bytes: u64, ceiling: u64) {
+    let style = Style::stderr();
+    let t = personal::sum_capped(scans, max_file_bytes);
+    let note = if ceiling > 0 {
+        format!("limit {}", human_size(ceiling))
+    } else {
+        String::new()
+    };
+    let size = human_size(t.bytes);
+    eprintln!(
+        "{}",
+        style.row(None, "Personal files", t.files, &size, &note)
+    );
     for s in scans {
         let c = s.capped(max_file_bytes);
         eprintln!(
-            "  {}  {} files, {}{}",
-            s.folder.display(),
-            c.files,
+            "    {}  {:>9}   {} files",
+            ui::fit(&ui::short_path(&s.folder), 32),
             human_size(c.bytes),
-            if c.skipped_files > 0 {
-                format!(
-                    "  ({} files / {} skipped by size cap)",
-                    c.skipped_files,
-                    human_size(c.skipped_bytes)
-                )
-            } else {
-                String::new()
-            }
+            c.files
         );
-        if !s.repo_roots.is_empty() {
-            eprintln!(
-                "      {WARN} contains {} git repo(s) holding {} - also covered by the git category",
-                s.repo_roots.len(),
-                human_size(s.repo_bytes)
+        if c.skipped_files > 0 {
+            let skipped = format!(
+                "{} over the size limit will NOT be saved ({})",
+                ui::plural(c.skipped_files as u64, "file", "files"),
+                human_size(c.skipped_bytes)
             );
+            eprintln!("      {}", style.warning(&skipped));
         }
         if s.unreadable > 0 {
-            eprintln!("      {WARN} {} entries could not be read", s.unreadable);
+            let n = ui::plural(s.unreadable as u64, "entry", "entries");
+            eprintln!(
+                "      {}",
+                style.warning(&format!("{n} unreadable, will NOT be saved"))
+            );
+        }
+        if !s.repo_roots.is_empty() {
+            let n = ui::plural(s.repo_roots.len() as u64, "Git repo", "Git repos");
+            eprintln!("      {}", style.dim(&format!("includes {n}")));
         }
     }
-    let t = personal::sum_capped(scans, max_file_bytes);
-    eprintln!(
-        "  TOTAL personal files: {} files, {}",
-        t.files,
-        human_size(t.bytes)
-    );
-    if ceiling > 0 {
-        eprintln!("  ceiling (max_total_bytes): {}", human_size(ceiling));
+}
+
+pub fn print_overview(c: &AssetCatalog, cfg: &Config, included: [bool; 6], verbose: bool) {
+    let style = Style::stderr();
+    let counts = category_counts(c);
+    let total = |sizes: &mut dyn Iterator<Item = u64>| human_size(sizes.sum());
+
+    if let Some(err) = &c.packages.error {
+        eprintln!(
+            "{}",
+            style.warning(&format!("The package list will NOT be saved: {err}"))
+        );
+    }
+
+    let mut repo_notes = Vec::new();
+    let dirty = c.git_repos.iter().filter(|r| r.has_uncommitted_changes);
+    let no_remote = c.git_repos.iter().filter(|r| r.remote_url.is_none());
+    for (n, what) in [
+        (dirty.count(), "modified"),
+        (no_remote.count(), "without a remote"),
+    ] {
+        if n > 0 {
+            repo_notes.push(format!("{n} {what}"));
+        }
+    }
+    let apps: Vec<&str> = c
+        .software
+        .iter()
+        .filter(|s| cfg.software_enabled(&s.id))
+        .map(|s| s.id.as_str())
+        .collect();
+    let off: Vec<&str> = c
+        .software
+        .iter()
+        .filter(|s| !cfg.software_enabled(&s.id))
+        .map(|s| s.id.as_str())
+        .collect();
+    let mut app_note = ui::first_few(&apps, if off.is_empty() { 3 } else { 1 });
+    if !off.is_empty() {
+        app_note.push_str(&format!(" (off: {})", ui::first_few(&off, 1)));
+    }
+    let sizes = [
+        String::new(),
+        total(&mut c.dotfiles.iter().map(|d| d.size_bytes)),
+        total(&mut c.git_repos.iter().map(|r| r.size_bytes)),
+        String::new(),
+        total(&mut c.env_files.iter().map(|f| f.size_bytes)),
+        String::new(),
+    ];
+    let notes = [
+        c.packages.manager.clone(),
+        String::new(),
+        repo_notes.join(", "),
+        String::new(),
+        "may contain passwords and keys".into(),
+        app_note,
+    ];
+    eprintln!("\n{}", style.table_head());
+    let offered = offered_categories(counts);
+    for i in 0..counts.len() {
+        let line = match offered.iter().position(|&o| o == i) {
+            None => style.row(None, CATEGORY_LABELS[i], 0, "", ""),
+            Some(pos) => {
+                let note = if included[i] {
+                    notes[i].as_str()
+                } else {
+                    "off in your config"
+                };
+                style.row(
+                    Some(pos + 1),
+                    CATEGORY_LABELS[i],
+                    counts[i],
+                    &sizes[i],
+                    note,
+                )
+            }
+        };
+        eprintln!("{line}");
+    }
+    eprintln!();
+
+    if !c.git_repos.is_empty() {
+        let commits: u64 = c.git_repos.iter().map(|r| r.local_commits).sum();
+        let stashes: usize = c.git_repos.iter().map(|r| r.stashes).sum();
+        if commits > 0 || stashes > 0 {
+            eprintln!(
+                "Git repos include {} not on a remote, and {}.",
+                ui::plural(commits, "commit", "commits"),
+                ui::plural(stashes as u64, "stash", "stashes")
+            );
+        }
+        eprintln!("Files that Git ignores are not saved, except .env files.");
+        let logins = c.git_repos.iter().filter(|r| r.url_had_login).count();
+        if logins > 0 {
+            let n = ui::plural(logins as u64, "remote URL contains", "remote URLs contain");
+            eprintln!(
+                "{}",
+                style.warning(&format!("{n} a login, which will NOT be saved"))
+            );
+        }
+    }
+    for k in cfg.unknown_software_keys() {
+        eprintln!(
+            "{}",
+            style.warning(&format!("unknown app {k:?} under [software] in the config"))
+        );
+    }
+    if verbose {
+        print_details(c, cfg.behavior.warn_on_duplicate_clones);
+    } else {
+        eprintln!("Use --verbose to list every item.");
     }
     eprintln!();
 }
 
-pub fn print_summary(c: &AssetCatalog, show_duplicates: bool) {
-    eprintln!("\n== Discovered assets ==");
+fn print_details(c: &AssetCatalog, show_duplicates: bool) {
+    let style = Style::stderr();
+    let heading = |i: usize| eprintln!("\n{}", style.stage(CATEGORY_LABELS[i]));
 
-    match &c.packages.error {
-        Some(err) => eprintln!("Packages ({}): query failed: {err}", c.packages.manager),
-        None => eprintln!(
-            "Packages ({}): {} explicitly installed",
-            c.packages.manager, c.packages.explicit_count
-        ),
+    if !c.dotfiles.is_empty() {
+        heading(1);
+        for d in &c.dotfiles {
+            print_file(&d.path, Some(d.size_bytes));
+        }
     }
-
-    let dot_total: u64 = c.dotfiles.iter().map(|d| d.size_bytes).sum();
-    eprintln!(
-        "Dotfiles: {} found, {}",
-        c.dotfiles.len(),
-        human_size(dot_total)
-    );
-    for d in &c.dotfiles {
-        eprintln!("    {}  ({})", d.path.display(), human_size(d.size_bytes));
-    }
-
-    let repo_total: u64 = c.git_repos.iter().map(|r| r.size_bytes).sum();
-    let dirty = c
-        .git_repos
-        .iter()
-        .filter(|r| r.has_uncommitted_changes)
-        .count();
-    eprintln!(
-        "Git repos: {} found, {} ({} with uncommitted changes)",
-        c.git_repos.len(),
-        human_size(repo_total),
-        dirty
-    );
-    for r in &c.git_repos {
-        let marker = if r.has_uncommitted_changes { WARN } else { " " };
-        eprintln!(
-            "  {marker} {}  [{}]  {}  {}",
-            r.path.display(),
-            r.branch,
-            r.remote_url.as_deref().unwrap_or("(no remote)"),
-            human_size(r.size_bytes)
-        );
-        if show_duplicates {
-            for other in &r.duplicate_of {
-                eprintln!("        duplicate of {}", other.display());
+    if !c.git_repos.is_empty() {
+        heading(2);
+        for r in &c.git_repos {
+            let edits = if r.has_uncommitted_changes {
+                format!("edits {}", human_size(r.size_bytes))
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "    {}  {}  {}",
+                style.path(&ui::fit(&ui::short_path(&r.path), 36)),
+                style.branch(&ui::fit(ui::branch_label(&r.branch), 18)),
+                style.changed(&edits)
+            );
+            eprintln!("{}", line.trim_end());
+            let mut local = Vec::new();
+            if r.local_commits > 0 {
+                local.push(ui::plural(r.local_commits, "local commit", "local commits"));
+            }
+            if r.stashes > 0 {
+                local.push(ui::plural(r.stashes as u64, "stash", "stashes"));
+            }
+            if !local.is_empty() {
+                eprintln!("      {}", style.good(&local.join(", ")));
+            }
+            if let Some(main) = &r.worktree_of {
+                let note = format!("worktree of {}", ui::short_path(main));
+                eprintln!("      {}", style.dim(&note));
+                continue;
+            }
+            let from = r.remote_url.as_deref().map(ui::safe_url);
+            let from = from.unwrap_or_else(|| "no remote".into());
+            eprintln!("      {}", style.dim(&from));
+            if show_duplicates {
+                for other in &r.duplicate_of {
+                    let note = format!("same remote and branch as {}", ui::short_path(other));
+                    eprintln!("      {}", style.dim(&note));
+                }
             }
         }
     }
-
-    eprintln!("Docker compose files: {}", c.docker_compose.len());
-    for p in &c.docker_compose {
-        eprintln!("    {}", p.display());
+    if !c.docker_compose.is_empty() {
+        heading(3);
+        for p in &c.docker_compose {
+            print_file(p, None);
+        }
     }
-
-    let env_total: u64 = c.env_files.iter().map(|f| f.size_bytes).sum();
-    eprintln!(
-        "Env files: {} found, {}",
-        c.env_files.len(),
-        human_size(env_total)
-    );
-    for f in &c.env_files {
-        eprintln!("    {}  ({})", f.path.display(), human_size(f.size_bytes));
+    if !c.env_files.is_empty() {
+        heading(4);
+        for f in &c.env_files {
+            print_file(&f.path, Some(f.size_bytes));
+        }
     }
-    eprintln!();
+    if !c.software.is_empty() {
+        heading(5);
+        for s in &c.software {
+            eprintln!("    {}", s.name);
+        }
+    }
+}
+
+fn print_file(path: &Path, size: Option<u64>) {
+    let style = Style::stderr();
+    match size {
+        Some(size) => eprintln!(
+            "    {}  {}",
+            style.path(&ui::fit(&ui::short_path(path), 60)),
+            style.good(&format!("{:>9}", human_size(size)))
+        ),
+        None => eprintln!("    {}", style.path(&ui::short_path(path))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_categories_are_not_offered_and_keep_their_setting() {
+        let offered = offered_categories([224, 4, 15, 0, 0, 7]);
+        assert_eq!(offered, [0, 1, 2, 5]);
+        let defaults = [true, true, true, true, false, true];
+        let flags = merge_choice(defaults, &offered, &[false, true, true, false]);
+        assert_eq!(flags, [false, true, true, true, false, false]);
+    }
 }

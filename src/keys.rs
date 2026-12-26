@@ -12,6 +12,8 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand_core::OsRng;
 
 const IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-";
+/// Comment line in `recipient.key` naming the key that signs the backups it decrypts.
+const SIGNER_PREFIX: &str = "# signing key: ";
 
 pub struct KeyPaths {
     pub dir: PathBuf,
@@ -50,10 +52,10 @@ pub fn from_hex(s: &str) -> Result<Vec<u8>> {
 
 pub struct Generated {
     pub signing_pubkey_hex: String,
-    pub recipient: String,
+    pub kept: Vec<PathBuf>,
 }
 
-/// Generate both keypairs and write them.keys unless `force`.
+/// Generates and writes both keypairs. Refuses if any exist, unless `force`.
 pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     let existing: Vec<&Path> = [&paths.signing, &paths.identity, &paths.recipient]
         .into_iter()
@@ -63,11 +65,16 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     if !existing.is_empty() && !force {
         let list: Vec<String> = existing.iter().map(|p| p.display().to_string()).collect();
         bail!(
-            "keys already exist: {}\nOverwriting would orphan every backup made with them. \
-             Re-run with --force if you really mean it.",
+            "keys already exist: {}\nTo restore a backup you already have what you need; do not \
+             make new keys. To start over anyway, use --force: the old keys are renamed, and you \
+             still need them for older backups.",
             list.join(", ")
         );
     }
+    let kept = existing
+        .into_iter()
+        .map(set_aside)
+        .collect::<Result<Vec<_>>>()?;
 
     fs::DirBuilder::new()
         .recursive(true)
@@ -78,6 +85,7 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     let signing = SigningKey::generate(&mut OsRng);
     let identity = age::x25519::Identity::generate();
     let recipient = identity.to_public().to_string();
+    let signing_pubkey_hex = to_hex(signing.verifying_key().as_bytes());
 
     write_private(
         &paths.signing,
@@ -86,8 +94,8 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     write_private(
         &paths.identity,
         format!(
-            "# husk age identity (PRIVATE the recovery secret for your backups)\n\
-             # public key: {recipient}\n{}\n",
+            "# husk recovery key. PRIVATE: this file decrypts and checks your backups.\n\
+             # public key: {recipient}\n{SIGNER_PREFIX}{signing_pubkey_hex}\n{}\n",
             identity.to_string().expose_secret()
         )
         .as_bytes(),
@@ -95,9 +103,55 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     write_private(&paths.recipient, format!("{recipient}\n").as_bytes())?;
 
     Ok(Generated {
-        signing_pubkey_hex: to_hex(signing.verifying_key().as_bytes()),
-        recipient,
+        signing_pubkey_hex,
+        kept,
     })
+}
+
+/// Renames an old key to `<name>.old-<time>`. Keys are never overwritten or deleted.
+fn set_aside(path: &Path) -> Result<PathBuf> {
+    let time = chrono::Local::now().format("%Y%m%dT%H%M%S");
+    let mut n = 0;
+    loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".old-{time}"));
+        if n > 0 {
+            name.push(format!("-{n}"));
+        }
+        let old = PathBuf::from(name);
+        if fs::symlink_metadata(&old).is_err() {
+            fs::rename(path, &old).with_context(|| format!("cannot rename {}", path.display()))?;
+            return Ok(old);
+        }
+        n += 1;
+    }
+}
+
+pub fn trusted_signers(paths: &KeyPaths) -> Result<Vec<VerifyingKey>> {
+    let mut found = Vec::new();
+    if paths.signing.exists() {
+        found.push(load_signing_key(paths)?.verifying_key());
+    }
+    if let Ok(text) = fs::read_to_string(&paths.identity) {
+        if let Some(hex) = text.lines().find_map(|l| l.strip_prefix(SIGNER_PREFIX)) {
+            let key = parse_verifying_key(hex)
+                .with_context(|| format!("bad signing key in {}", paths.identity.display()))?;
+            if !found.contains(&key) {
+                found.push(key);
+            }
+        }
+    }
+    if found.is_empty() {
+        bail!(
+            "there is no key here to check the backup against.\n\
+             On a new machine, first copy your recovery key to {}.\n\
+             If it is already there, it was made by an older husk: add --pubkey <signing key>. \
+             `husk keygen` printed that key, and `husk verify` shows it as Signer on the old \
+             machine.",
+            paths.identity.display()
+        );
+    }
+    Ok(found)
 }
 
 /// Write with mode 0600 from creation, and force if the file already existed.
@@ -176,4 +230,61 @@ pub fn parse_verifying_key(hex: &str) -> Result<VerifyingKey> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("public key must be 32 bytes (64 hex chars)"))?;
     VerifyingKey::from_bytes(&bytes).context("not a valid Ed25519 public key")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(name: &str) -> KeyPaths {
+        let dir = env::temp_dir().join(format!("husk-keys-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        KeyPaths {
+            signing: dir.join("signing.key"),
+            identity: dir.join("recipient.key"),
+            recipient: dir.join("recipient.pub"),
+            dir,
+        }
+    }
+
+    #[test]
+    fn the_recovery_key_alone_is_enough_on_a_new_machine() {
+        let p = paths("recovery");
+        let made = generate(&p, false).unwrap();
+        fs::remove_file(&p.signing).unwrap();
+        fs::remove_file(&p.recipient).unwrap();
+
+        let signers = trusted_signers(&p).unwrap();
+        assert_eq!(signers.len(), 1);
+        assert_eq!(to_hex(signers[0].as_bytes()), made.signing_pubkey_hex);
+        load_identity(&p).unwrap();
+
+        // A key file from before the signer was recorded still decrypts, and says what to do.
+        let old: String = fs::read_to_string(&p.identity)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with(SIGNER_PREFIX))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&p.identity, old).unwrap();
+        load_identity(&p).unwrap();
+        assert!(trusted_signers(&p)
+            .unwrap_err()
+            .to_string()
+            .contains("--pubkey"));
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
+
+    #[test]
+    fn force_keeps_the_old_keys() {
+        let p = paths("force");
+        generate(&p, false).unwrap();
+        let before = fs::read(&p.identity).unwrap();
+        assert!(generate(&p, false).is_err());
+        let again = generate(&p, true).unwrap();
+        assert_eq!(again.kept.len(), 3);
+        assert_ne!(fs::read(&p.identity).unwrap(), before);
+        assert!(again.kept.iter().any(|k| fs::read(k).unwrap() == before));
+        fs::remove_dir_all(&p.dir).unwrap();
+    }
 }

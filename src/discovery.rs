@@ -83,9 +83,25 @@ pub struct GitRepoEntry {
     pub path: PathBuf,
     pub branch: String,
     pub has_uncommitted_changes: bool,
+    /// Never contains a password or token; see `url_had_login`.
     pub remote_url: Option<String>,
+    pub url_had_login: bool,
+    pub remote_name: Option<String>,
+    pub local_commits: u64,
+    pub branches: Vec<LocalBranch>,
+    pub stashes: usize,
+    pub common_dir: Option<PathBuf>,
+    /// Another listed checkout of the same repo, which carries its branches and stashes.
+    pub worktree_of: Option<PathBuf>,
     pub size_bytes: u64,
     pub duplicate_of: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalBranch {
+    pub name: String,
+    pub current: bool,
+    pub local_commits: Option<u64>,
 }
 
 /// Path and size only;
@@ -141,11 +157,17 @@ pub fn discover_assets(
         &mut env_files,
     );
 
-    if !opts.skip_repos {
-        scan_home_level(home, &seen_roots, opts, &mut git_repos);
-    }
+    scan_home_level(
+        home,
+        &seen_roots,
+        opts,
+        &mut git_repos,
+        &mut docker_compose,
+        &mut env_files,
+    );
 
     git_repos.sort_by(|a, b| a.path.cmp(&b.path));
+    mark_worktrees(&mut git_repos);
     mark_duplicates(&mut git_repos);
     docker_compose.sort();
     env_files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -179,11 +201,14 @@ fn scan_unique_roots(
     seen_roots
 }
 
+/// Repos directly under `home` get the same scan as the dev roots; other folders are left alone.
 fn scan_home_level(
     home: &Path,
     scanned_roots: &[PathBuf],
     opts: &DiscoveryOptions,
     repos: &mut Vec<GitRepoEntry>,
+    compose: &mut Vec<PathBuf>,
+    env_files: &mut Vec<FileEntry>,
 ) {
     let Ok(entries) = fs::read_dir(home) else {
         return;
@@ -199,10 +224,9 @@ fn scan_home_level(
         }
         let path = entry.path();
         let canonical = canonical_or_self(&path);
-        let already_covered = scanned_roots.iter().any(|r| canonical.starts_with(r))
-            || repos.iter().any(|r| r.path == path);
+        let already_covered = scanned_roots.iter().any(|r| canonical.starts_with(r));
         if !already_covered && !opts.repo_excluded(&path) && path.join(".git").exists() {
-            repos.push(inspect_repo(&path, &opts.excludes));
+            scan_root(&path, opts, repos, compose, env_files);
         }
     }
 }
@@ -260,7 +284,7 @@ fn scan_root(
     }
 }
 
-fn is_env_file(name: &str) -> bool {
+pub(crate) fn is_env_file(name: &str) -> bool {
     if name == ".env" {
         return true;
     }
@@ -407,13 +431,45 @@ fn repo_backup_size(path: &Path, status: Option<&[u8]>, excludes: &Excludes) -> 
         + diff_bytes(&["--cached"])
 }
 
-fn repo_remote_url(path: &Path) -> Option<String> {
-    git(path, &["remote", "get-url", "origin"])
-        .or_else(|| {
-            let first = git(path, &["remote"])?.lines().next()?.to_string();
-            git(path, &["remote", "get-url", &first])
-        })
-        .filter(|u| !u.is_empty())
+fn repo_remote(path: &Path) -> Option<(String, String)> {
+    let url_of = |name: &str| git(path, &["remote", "get-url", name]).filter(|u| !u.is_empty());
+    if let Some(url) = url_of("origin") {
+        return Some(("origin".to_string(), url));
+    }
+    let first = git(path, &["remote"])?.lines().next()?.to_string();
+    let url = url_of(&first)?;
+    Some((first, url))
+}
+
+fn local_commit_count(path: &Path, remote: Option<&str>, from: &[&str]) -> Option<u64> {
+    let known = remote.map(|r| format!("--remotes={r}"));
+    let mut args = vec!["rev-list", "--count"];
+    args.extend_from_slice(from);
+    if let Some(known) = &known {
+        args.extend(["--not", known.as_str()]);
+    }
+    git(path, &args).and_then(|n| n.parse().ok())
+}
+
+fn local_branches(path: &Path, current: &str, remote: Option<&str>) -> Vec<LocalBranch> {
+    let list = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    )
+    .unwrap_or_default();
+    let entry = |name: &str, from: &str| LocalBranch {
+        name: name.to_string(),
+        current: name == current,
+        local_commits: local_commit_count(path, remote, &[from]),
+    };
+    let mut branches: Vec<LocalBranch> = list
+        .lines()
+        .map(|r| entry(r.trim_start_matches("refs/heads/"), r))
+        .collect();
+    if !branches.iter().any(|b| b.current) {
+        branches.push(entry(current, "HEAD"));
+    }
+    branches
 }
 
 fn inspect_repo(path: &Path, excludes: &Excludes) -> GitRepoEntry {
@@ -430,15 +486,51 @@ fn inspect_repo(path: &Path, excludes: &Excludes) -> GitRepoEntry {
     );
     let has_uncommitted_changes = status.as_ref().is_none_or(|s| !s.is_empty());
     let size_bytes = repo_backup_size(path, status.as_deref(), excludes);
-    let remote_url = repo_remote_url(path);
+    let (remote_name, full_url) = repo_remote(path).unzip();
+    let remote_url = full_url.as_deref().map(crate::ui::safe_url);
+    let url_had_login = remote_url != full_url;
+    let remote = remote_name.as_deref();
+    let local_commits = local_commit_count(path, remote, &["--branches", "HEAD"]).unwrap_or(0);
+    let branches = local_branches(path, &branch, remote);
+    let stashes = git(path, &["stash", "list"]).map_or(0, |s| s.lines().count());
 
     GitRepoEntry {
         path: path.to_path_buf(),
         branch,
         has_uncommitted_changes,
         remote_url,
+        url_had_login,
+        remote_name,
+        local_commits,
+        branches,
+        stashes,
+        common_dir: git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(PathBuf::from),
+        worktree_of: None,
         size_bytes,
         duplicate_of: vec![],
+    }
+}
+
+/// Linked worktrees share branches and stashes, so only one checkout per repo carries them: the main one if it is listed, else the first.
+fn mark_worktrees(repos: &mut [GitRepoEntry]) {
+    let main = |r: &GitRepoEntry| r.common_dir == Some(canonical_or_self(&r.path).join(".git"));
+    for i in 0..repos.len() {
+        if repos[i].common_dir.is_none() {
+            continue;
+        }
+        let mut same = (0..repos.len()).filter(|&j| repos[j].common_dir == repos[i].common_dir);
+        let first = same.clone().next().unwrap_or(i);
+        let owner = same.find(|&j| main(&repos[j])).unwrap_or(first);
+        if owner != i {
+            repos[i].worktree_of = Some(repos[owner].path.clone());
+            repos[i].local_commits = 0;
+            repos[i].stashes = 0;
+            repos[i].branches.retain(|b| b.current);
+        }
     }
 }
 
@@ -476,5 +568,37 @@ pub fn human_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repos_directly_under_home_are_scanned_for_env_and_compose_files() {
+        let home = std::env::temp_dir().join(format!("husk-home-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("app/.git")).unwrap();
+        fs::create_dir_all(home.join("app/api")).unwrap();
+        fs::create_dir_all(home.join("not-a-repo")).unwrap();
+        for f in ["app/.env", "app/api/compose.yml", "not-a-repo/.env"] {
+            fs::write(home.join(f), "x").unwrap();
+        }
+        let scan = |skip_repos| {
+            let opts = DiscoveryOptions {
+                skip_repos,
+                ..Default::default()
+            };
+            let (mut repos, mut compose, mut env) = (vec![], vec![], vec![]);
+            scan_home_level(&home, &[], &opts, &mut repos, &mut compose, &mut env);
+            let env: Vec<PathBuf> = env.into_iter().map(|f| f.path).collect();
+            (repos.len(), compose, env)
+        };
+        let compose = vec![home.join("app/api/compose.yml")];
+        let env = vec![home.join("app/.env")];
+        assert_eq!(scan(false), (1, compose.clone(), env.clone()));
+        assert_eq!(scan(true), (0, compose, env), "independent of git_repos");
+        fs::remove_dir_all(&home).unwrap();
     }
 }

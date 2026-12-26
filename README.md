@@ -1,53 +1,115 @@
 # Husk
 
-Back up your Linux setup into one signed, encrypted file, and restore it on a fresh install.
+[![CI](https://raster.shields.io/github/actions/workflow/status/gmpaliwal07/husk/ci.yml.png?branch=master&label=CI)](https://github.com/gmpaliwal07/husk/actions/workflows/ci.yml)
+![Status: early development](https://raster.shields.io/badge/status-early%20development-orange.png)
+![Platform: Arch and Debian families](https://raster.shields.io/badge/platform-Arch%20%7C%20Debian-1793d1.png)
+[![License: MIT](https://raster.shields.io/badge/license-MIT-2ea44f.png)](LICENSE)
+![Built with Rust](https://raster.shields.io/badge/built%20with-Rust-b7410e.png)
 
-```
-husk backup                 # before anything goes wrong
-husk restore backup.husk    # on the new machine
-```
+**Move your Linux development setup to a new machine, including the work you haven't pushed.**
 
-## What it captures
+![Husk's full-screen interface: how much work exists only on this machine, a tick list of what was found, and the branches of the selected repo](docs/demo/tui.png)
 
-- **Packages:** explicitly installed (`pacman` / `apt`)
-- **Git repos:** uncommitted diffs and untracked files
-- **Dotfiles:** shell configs, `.gitconfig`, plus any you add
-- **Env and compose files:** captured, but sensitive
-- **App config:** VS Code, oh-my-zsh, starship, Flatpak, GNOME, global dev tools (`npm -g`, `pipx`, `cargo install`), crontab (opt-in)
-- **Personal files:** opt-in, with size caps
+Reinstalling packages is the easy part. What hurts is the rest: the stash you forgot, the branch you never pushed, the `.env` that was never in Git, the editor set up just so.
 
-Never captured: passwords, cookies, session tokens, SSH/GPG private keys, browser history.
+Husk finds those things, saves them to one encrypted file, and puts them back on a fresh install.
+
+- **Finds unsaved work:** unpushed commits on every branch, stashes, and uncommitted changes
+- **You choose:** tick what to keep, down to a single file or package
+- **Encrypted and signed:** one file, opened only with your recovery key
+- **Local:** no account and no server
+- **Asks first:** a restore shows its plan and keeps a copy of any file it replaces
+
+> **Husk is in early development.** Keep another backup of anything you can't lose.
 
 ## Install
 
-Needs [Rust](https://www.rust-lang.org/tools/install).
+You need Git and [Rust](https://www.rust-lang.org/tools/install).
 
 ```bash
 cargo install --git https://github.com/gmpaliwal07/husk.git
 ```
 
-Uninstall with `cargo uninstall husk`. Keys and config live in `~/.config/husk/`.
-
-## Usage
+## Back up your machine
 
 ```bash
-husk keygen                 # create signing + recovery keys
-husk configure              # choose categories, paths, exclusions
-husk backup                 # write a .husk file
-husk verify backup.husk     # check integrity without restoring
-husk restore backup.husk    # check compatibility, show a plan, ask, then write
+husk keygen     # once: create your keys
+husk            # open Husk
 ```
 
-For unattended runs, set `auto_confirm` in the config and add `husk backup` to cron.
+Tick what you want and press `b`.
 
-**Keep copies off the machine.** Husk only writes locally. Copy the `.husk` file and `~/.config/husk/recipient.key` somewhere safe. Without that key, backups can't be decrypted. Guard `signing.key` too: anyone with it can forge a backup that you'd trust.
+![Pressing b shows what will be backed up and asks before continuing](docs/demo/confirm.png)
 
-## How it works
+| Key | Action |
+|---|---|
+| `↑` `↓` | Move |
+| `Enter` | Open or close a group |
+| `Space` | Tick or untick |
+| `/` | Search |
+| `b` | Back up what is ticked |
+| `?` | Show all keys |
+| `q` | Quit |
 
-A `.husk` file is a plaintext header (OS info), a signed manifest, an Ed25519 signature, and an `age`-encrypted payload. Restore checks compatibility, verifies the signature, decrypts, shows the plan, and asks before writing. Replaced files are saved as `<path>.husk-backup-<timestamp>`.
+Then copy two things off this machine and keep them in different places:
 
-`--pubkey` makes `verify` and `restore` trust a key other than your own, so use it only for keys you trust. `restore` asks for confirmation when it doesn't match yours.
+1. **The `.husk` file.** Keep it private: its contents are encrypted, but package names, file paths and Git remote URLs can be read without a key.
+2. **Your recovery key,** `~/.config/husk/recipient.key`. Nothing else can open the backup.
 
-## Status
+## Restore on a new machine
 
-Debian and Arch-based distros on x86_64. Not production-hardened: keep your backups as a second copy.
+1. Install Husk. Use the same username and the same distro family: Arch to Arch, or Debian to Debian.
+2. Put `recipient.key` in `~/.config/husk/`. You don't need `husk keygen` here.
+3. Run the restore, read the plan, and approve it:
+
+```bash
+husk restore backup.husk
+```
+
+Files it replaces are kept as `<name>.husk-backup-<time>`.
+
+To try it safely first, restore into a separate folder. This installs no packages:
+
+```bash
+husk restore backup.husk --target-root /tmp/try
+```
+
+## What it saves
+
+| What | Details |
+|---|---|
+| **Git repos** | Uncommitted changes, untracked files, stashes, local branches, and commits your remote doesn't have. Repos with no remote are saved in full. |
+| **Packages** | The ones you installed yourself, from `pacman` or `apt` |
+| **Dotfiles** | Shell, Git, Neovim, Vim, tmux and SSH client config, plus any you add |
+| **Project files** | `.env` and Docker Compose files, even when Git ignores them |
+| **App settings** | VS Code, GNOME, Flatpak, oh-my-zsh, terminals, JetBrains IDEs, `npm -g`, `pipx`, `cargo install` and more |
+| **Personal folders** | Off by default, with size limits. Use `husk backup` for these. |
+
+Husk doesn't look for browser passwords, cookies, or SSH and GPG private keys. It does save `.env` files, untracked files and any folders you add, and those can hold secrets.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `husk` | Opens the full-screen interface |
+| `husk backup` | Backs up from the command line |
+| `husk verify <file>` | Checks that a backup is intact and signed |
+| `husk restore <file>` | Shows the plan, asks, then restores |
+| `husk configure` | Sets what gets backed up and where |
+| `husk keygen` | Creates your signing and recovery keys |
+
+For scheduled backups, turn on `auto_confirm` in `husk configure` and run `husk backup` from cron.
+
+## Security
+
+Contents are encrypted with [age](https://age-encryption.org) and signed with Ed25519. Husk won't restore a file that fails verification, and `--force` can't override that. Unpushed Git work is stored as a standard [Git bundle](https://git-scm.com/docs/git-bundle).
+
+Found a vulnerability? Please [report it privately](SECURITY.md).
+
+## Contributing
+
+Tried Husk on a real reinstall? [Tell us how it went](https://github.com/gmpaliwal07/husk/issues/new/choose). To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)

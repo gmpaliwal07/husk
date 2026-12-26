@@ -4,14 +4,16 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek};
-use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::archive::format::{unsanitize_path, Manifest, RepoRecord};
+use crate::archive::gitwork::{self, GitWork};
 use crate::os_detect::OsInfo;
+use crate::ui::{safe_url, Style};
 
 pub struct Options {
     pub target_root: Option<PathBuf>,
@@ -63,30 +65,6 @@ pub fn check_compat(backup: &OsInfo, here: &OsInfo, force: bool) -> Result<Vec<S
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-}
-
-pub struct Staging {
-    pub dir: PathBuf,
-}
-
-impl Staging {
-    pub fn create() -> Result<Self> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("husk-restore-{}-{nanos}", std::process::id()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .with_context(|| format!("cannot create staging dir {}", dir.display()))?;
-        Ok(Staging { dir })
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +160,9 @@ pub struct RepoItem {
     pub target: PathBuf,
     pub exists: bool,
     pub patch: Option<PathBuf>,
+    /// `refs.json` and `commits.bundle`; absent in backups made by older versions.
+    pub refs: Option<PathBuf>,
+    pub bundle: Option<PathBuf>,
     pub untracked: Vec<RelItem>,
     pub binary: Vec<RelItem>,
 }
@@ -317,6 +298,8 @@ pub fn build_plan(manifest: Manifest, members: Vec<Member>, opts: &Options) -> P
                 target,
                 exists,
                 patch: None,
+                refs: None,
+                bundle: None,
                 untracked: vec![],
                 binary: vec![],
             }
@@ -393,7 +376,11 @@ fn place_known_member(
         ));
         return;
     }
-    let full = p.original.join(&p.rel);
+    let full = if p.rel.as_os_str().is_empty() {
+        p.original.clone()
+    } else {
+        p.original.join(&p.rel)
+    };
     let target = map_target(root, &full);
     let state = state_of(&m.source, &target);
     let size = file_size(&m.source);
@@ -508,6 +495,16 @@ fn place_repo_member(
                 repos[i].patch = Some(p);
             }
         }
+        gitwork::REFS_FILE | gitwork::BUNDLE_FILE if comps.len() == 3 => {
+            if let Source::File(p) = m.source {
+                let slot = if kind == gitwork::REFS_FILE {
+                    &mut repos[i].refs
+                } else {
+                    &mut repos[i].bundle
+                };
+                *slot = Some(p);
+            }
+        }
         "untracked" if comps.len() > 3 => repos[i].untracked.push(RelItem {
             rel: sub,
             source: m.source,
@@ -533,12 +530,12 @@ pub struct Report {
 impl Report {
     fn ok(&mut self, msg: impl Into<String>) {
         let m = msg.into();
-        println!("  ok    {m}");
+        println!("  {}    {m}", Style::stdout().good("ok"));
         self.ok.push(m);
     }
     fn fail(&mut self, msg: impl Into<String>) {
         let m = msg.into();
-        println!("  FAIL  {m}");
+        println!("  {}  {m}", Style::stdout().bad("FAIL"));
         self.failed.push(m);
     }
     fn manual(&mut self, msg: impl Into<String>) {
@@ -639,27 +636,31 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
     let mut report = Report::default();
     let ts = chrono::Local::now().format("%Y%m%dT%H%M%S").to_string();
 
-    println!("\n[1/5] packages");
+    let style = Style::stdout();
+    println!("{}", style.stage("(1/5) Installing packages"));
     install_packages(plan, package_manager, opts, &mut report);
 
-    // Files inside a not-yet-cloned repo wait for the clone, or it would fail on a non-empty dir.
+    // Files inside a repo wait for it: a clone needs an empty directory, and the repo's patch must apply before whole-file copies overwrite what it changes. Innermost repo wins.
     let owner = |f: &FileItem| {
         plan.repos
             .iter()
-            .position(|r| !r.exists && f.target.starts_with(&r.target))
+            .enumerate()
+            .filter(|(_, r)| f.target.starts_with(&r.target))
+            .max_by_key(|(_, r)| r.target.components().count())
+            .map(|(i, _)| i)
     };
 
-    println!("\n[2/5] files");
+    println!("{}", style.stage("(2/5) Restoring files"));
     let free: Vec<&FileItem> = plan.files.iter().filter(|f| owner(f).is_none()).collect();
     place_batch(&free, &ts, &mut report);
 
-    println!("\n[3/5] repositories");
+    println!("{}", style.stage("(3/5) Restoring Git repos"));
     for (i, repo) in plan.repos.iter().enumerate() {
         let deferred: Vec<&FileItem> = plan.files.iter().filter(|f| owner(f) == Some(i)).collect();
         restore_repo(repo, &deferred, &ts, &mut report);
     }
 
-    println!("\n[4/5] docker compose");
+    println!("{}", style.stage("(4/5) Compose files"));
     if report.compose_commands.is_empty() {
         println!("  (no compose files restored)");
     } else {
@@ -667,22 +668,13 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
         println!("  `docker compose up` unattended (this is intentional).");
     }
 
-    println!("\n[5/5] software configuration");
+    println!("{}", style.stage("(5/5) Restoring app settings"));
     let allow_external = opts.target_root.is_none() && !opts.skip_packages;
     if plan.software.is_empty() {
         println!("  (none in backup)");
     }
     for item in &plan.software {
         let app = &item.record.app;
-        let Some(handler) = crate::apps::find(app) else {
-            report.fail(format!(
-                "software {app}: no handler for this app in this husk version"
-            ));
-            report.manual(format!(
-                "{app}: upgrade husk or restore its configuration manually"
-            ));
-            continue;
-        };
         let entry = crate::apps::AppConfigEntry {
             app: app.clone(),
             data: item.record.data.clone(),
@@ -696,7 +688,19 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
             allow_external,
             ts: &ts,
         };
-        match handler.restore(&entry, &ctx) {
+        let restored = match crate::apps::find(app) {
+            Some(handler) => handler.restore(&entry, &ctx),
+            // Usually an app from the old machine's apps.toml, which is not here yet.
+            None if !entry.files.is_empty() => {
+                let mut rep = crate::apps::AppRestoreReport::default();
+                entry.files.iter().for_each(|f| ctx.place_file(f, &mut rep));
+                Ok(rep)
+            }
+            None => Err(anyhow::anyhow!(
+                "this version of husk does not know this app"
+            )),
+        };
+        match restored {
             Ok(rep) => {
                 for m in rep.ok {
                     report.ok(format!("{app}: {m}"));
@@ -881,41 +885,65 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
     let target = &repo.target;
     let mut freshly_cloned = false;
 
+    let work = match read_git_work(repo) {
+        Ok(w) => w,
+        Err(e) => {
+            report.fail(format!("repo {name}: saved Git refs are unreadable: {e:#}"));
+            None
+        }
+    };
+
     if !repo.exists {
-        let Some(url) = repo.record.remote_url.as_deref() else {
-            report.fail(format!(
-                "repo {name}: local-only repo (no remote), cannot be cloned; its uncommitted \
-                 changes were skipped"
-            ));
-            report.manual(format!(
-                "{name}: no remote existed, so nothing to clone. The captured patch/untracked \
-                 files remain in the .husk file."
-            ));
-            skipped(report, &name);
-            return;
-        };
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let clone = run_cmd(
-            Command::new("git")
-                .args(["clone", "--quiet", "--", url])
-                .arg(target)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                // URL comes from the manifest; refuse exotic transports like ext::.
-                .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
-        );
-        if let Err(e) = clone {
-            report.fail(format!("repo {name}: git clone {url} failed: {e:#}"));
+        if let Some(url) = repo.record.remote_url.as_deref() {
+            let clone = run_cmd(
+                Command::new("git")
+                    .args(["clone", "--quiet", "--", url])
+                    .arg(target)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    // URL comes from the manifest; refuse exotic transports like ext::.
+                    .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
+            );
+            let url = safe_url(url);
+            if let Err(e) = clone {
+                report.fail(format!("repo {name}: git clone {url} failed: {e:#}"));
+                report.manual(format!(
+                    "{name}: clone failed; re-run restore after fixing access to {url}"
+                ));
+                skipped(report, &name);
+                return;
+            }
+            report.ok(format!("repo {name}: cloned {url}"));
+        } else if let Some(work) = &work {
+            if let Err(e) = init_repo(target, work, &repo.record.branch) {
+                report.fail(format!("repo {name}: cannot create it: {e:#}"));
+                skipped(report, &name);
+                return;
+            }
+            report.ok(format!("repo {name}: created (it has no remote)"));
+        } else {
+            report.fail(format!(
+                "repo {name}: it has no remote and this backup holds no commits for it"
+            ));
             report.manual(format!(
-                "{name}: clone failed; re-run restore after fixing access to {url}"
+                "{name}: nothing to clone. Its patch and untracked files remain in the .husk file."
             ));
             skipped(report, &name);
             return;
         }
         freshly_cloned = true;
-        report.ok(format!("repo {name}: cloned {url}"));
+    }
 
+    if let Some(bundle) = &repo.bundle {
+        if let Err(e) = gitwork::import_bundle(target, bundle) {
+            report.fail(format!("repo {name}: local commits not restored: {e:#}"));
+            save_beside(bundle, target, ".husk-local-commits.bundle", &name, report);
+        }
+    }
+
+    if freshly_cloned {
         if let Some(sha) = &repo.record.base_commit_sha {
             let branch = &repo.record.branch;
             let real_branch = !branch.starts_with('(');
@@ -948,7 +976,7 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
                         "repo {name}: cannot check out base commit {sha}: {e:#}"
                     ));
                     report.manual(format!(
-                        "{name}: base commit missing upstream (force-pushed/deleted?); left on default branch"
+                        "{name}: base commit not available (remote rewritten?); left on default branch"
                     ));
                 }
             }
@@ -969,7 +997,21 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         }
     }
 
-    place_batch(deferred, ts, report);
+    if let Some(work) = &work {
+        let restored = gitwork::restore_refs(target, work);
+        if !restored.done.is_empty() {
+            report.ok(format!(
+                "repo {name}: restored {}",
+                restored.done.join(", ")
+            ));
+        }
+        for p in restored.problems {
+            report.fail(format!("repo {name}: {p}"));
+        }
+        gitwork::drop_import_refs(target);
+    }
+
+    apply_patch(repo, &name, report);
 
     for (label, items, backup) in [
         ("untracked", &repo.untracked, !freshly_cloned),
@@ -990,37 +1032,67 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         }
     }
 
-    // git apply is all-or-nothing; on failure keep the raw patch for manual use.
-    if let Some(patch) = &repo.patch {
-        let applied = run_cmd(
+    place_batch(deferred, ts, report);
+}
+
+fn read_git_work(repo: &RepoItem) -> Result<Option<GitWork>> {
+    let Some(path) = &repo.refs else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+}
+
+fn init_repo(target: &Path, work: &GitWork, branch: &str) -> Result<()> {
+    if !matches!(work.object_format.as_str(), "sha1" | "sha256") {
+        bail!("unknown object format {:?}", work.object_format);
+    }
+    fs::create_dir_all(target)?;
+    let format = format!("--object-format={}", work.object_format);
+    git(target, &["init", "--quiet", &format])?;
+    if !branch.starts_with('(') {
+        git(
+            target,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        )?;
+    }
+    Ok(())
+}
+
+fn save_beside(from: &Path, target: &Path, suffix: &str, name: &str, report: &mut Report) {
+    let mut dest = target.as_os_str().to_owned();
+    dest.push(suffix);
+    let dest = PathBuf::from(dest);
+    match fs::copy(from, &dest) {
+        Ok(_) => report.manual(format!("{name}: saved a copy as {}", dest.display())),
+        Err(e) => report.fail(format!(
+            "repo {name}: could not save {}: {e}",
+            dest.display()
+        )),
+    }
+}
+
+/// `git apply` is all-or-nothing; on failure the raw patch is kept for manual use.
+fn apply_patch(repo: &RepoItem, name: &str, report: &mut Report) {
+    let Some(patch) = &repo.patch else { return };
+    let apply = |extra: &[&str]| {
+        run_cmd(
             Command::new("git")
                 .arg("-C")
-                .arg(target)
+                .arg(&repo.target)
                 .args(["apply", "--whitespace=nowarn"])
+                .args(extra)
                 .arg(patch),
-        );
-        match applied {
-            Ok(_) => report.ok(format!("repo {name}: diff applied")),
-            Err(e) => {
-                let mut dest = target.as_os_str().to_owned();
-                dest.push(".husk-unapplied.patch");
-                let dest = PathBuf::from(dest);
-                match fs::copy(patch, &dest) {
-                    Ok(_) => {
-                        report.fail(format!("repo {name}: git apply failed: {e:#}"));
-                        report.manual(format!(
-                            "{name}: patch did not apply; saved raw diff to {} - apply manually with \
-                             `git -C {} apply {}`",
-                            dest.display(),
-                            target.display(),
-                            dest.display()
-                        ));
-                    }
-                    Err(ce) => report.fail(format!(
-                        "repo {name}: git apply failed ({e:#}) AND saving the patch failed: {ce}"
-                    )),
-                }
-            }
+        )
+    };
+    match apply(&[]) {
+        Ok(_) => report.ok(format!("repo {name}: diff applied")),
+        // It can be undone cleanly, so an earlier restore already applied it.
+        Err(_) if apply(&["--reverse", "--check"]).is_ok() => {
+            report.ok(format!("repo {name}: edits already in place"));
+        }
+        Err(e) => {
+            report.fail(format!("repo {name}: git apply failed: {e:#}"));
+            save_beside(patch, &repo.target, ".husk-unapplied.patch", name, report);
         }
     }
 }
@@ -1067,5 +1139,44 @@ mod tests {
             map_target(Some(Path::new("/r")), Path::new("/home/a/.bashrc")),
             PathBuf::from("/r/home/a/.bashrc")
         );
+    }
+
+    #[test]
+    fn single_file_members_are_planned_and_written_as_files() {
+        let staging = crate::archive::staging::Staging::create().unwrap();
+        let root = staging.dir.join("root");
+        let original = PathBuf::from("/home/a/.bashrc");
+        let staged = staging.dir.join("0");
+        fs::write(&staged, "export A=1\n").unwrap();
+        fs::create_dir_all(root.join("home/a")).unwrap();
+        fs::write(root.join("home/a/.bashrc"), "old\n").unwrap();
+
+        let parsed = parse_member_name(Path::new("dotfiles/%2Fhome%2Fa%2F.bashrc")).unwrap();
+        let member = Member {
+            name: PathBuf::from("dotfiles/%2Fhome%2Fa%2F.bashrc"),
+            source: Source::File(staged),
+            mode: 0o644,
+        };
+        let (mut files, mut warnings) = (vec![], vec![]);
+        place_known_member(
+            "dotfile",
+            std::slice::from_ref(&original),
+            &parsed,
+            Some(&root),
+            member,
+            &mut files,
+            &mut warnings,
+        );
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let item = &files[0];
+        assert!(!item.target.as_os_str().to_string_lossy().ends_with('/'));
+        assert_eq!(item.state, State::Differs, "existing file must be noticed");
+        let placed = place(&item.source, &item.target, item.mode, true, "ts").unwrap();
+        let Placed::BackedUp(saved) = placed else {
+            panic!("the previous file must be kept");
+        };
+        assert_eq!(fs::read_to_string(saved).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(&item.target).unwrap(), "export A=1\n");
     }
 }

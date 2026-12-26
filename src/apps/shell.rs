@@ -101,7 +101,9 @@ fn custom_extensions(omz: &Path) -> Vec<serde_json::Value> {
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
             if let Some(url) = url.filter(|u| !u.is_empty()) {
-                found.push(json!({"kind": kind, "name": name, "remote_url": url}));
+                found.push(
+                    json!({"kind": kind, "name": name, "remote_url": crate::ui::safe_url(&url)}),
+                );
             }
         }
     }
@@ -225,8 +227,11 @@ impl AppHandler for ShellPlugins {
                         rep.ok
                             .push(format!("oh-my-zsh {kind} {name} already present"));
                     } else if !ctx.allow_external {
-                        rep.manual
-                            .push(format!("git clone {url} {}", dest.display()));
+                        rep.manual.push(format!(
+                            "git clone {} {}",
+                            crate::ui::safe_url(url),
+                            dest.display()
+                        ));
                     } else {
                         let out = Command::new("git")
                             .args(["clone", "--quiet", "--", url])
@@ -239,7 +244,8 @@ impl AppHandler for ShellPlugins {
                                 rep.ok.push(format!("cloned oh-my-zsh {kind} {name}"))
                             }
                             Ok(o) => rep.failed.push(format!(
-                                "oh-my-zsh {kind} {name}: git clone {url}: {}",
+                                "oh-my-zsh {kind} {name}: git clone {}: {}",
+                                crate::ui::safe_url(url),
                                 String::from_utf8_lossy(&o.stderr).trim()
                             )),
                             Err(e) => rep.failed.push(format!("oh-my-zsh {kind} {name}: {e}")),

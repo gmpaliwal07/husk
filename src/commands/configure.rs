@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
-use dialoguer::{Confirm, Input, MultiSelect, Select};
+use dialoguer::{Input, MultiSelect, Select};
 
 use crate::config::{expand_tilde, Categories, Config, Excludes, CATEGORY_NAMES};
 use crate::discovery::human_size;
@@ -11,6 +11,7 @@ use crate::os_detect;
 use crate::personal::{self, FolderScan};
 
 use super::backup;
+use crate::ui;
 
 pub fn run() -> Result<()> {
     if !std::io::stdin().is_terminal() {
@@ -26,14 +27,10 @@ pub fn run() -> Result<()> {
             let mut cfg = Config::default();
             let resolved = cfg.resolve(&home)?;
             let catalog = backup::discover(&resolved, &cfg, &os, &home, true)?;
-            backup::print_summary(&catalog, true);
+            backup::print_overview(&catalog, &cfg, [true; 6], false);
             let chosen = backup::select_categories(&catalog, [true; 6])?;
             cfg.categories = Categories::from_array(chosen);
-            if Confirm::new()
-                .with_prompt("Edit paths / output / behavior settings now?")
-                .default(false)
-                .interact()?
-            {
+            if ui::confirm("Edit paths / output / behavior settings now?", false)? {
                 edit_menu(&mut cfg)?;
             }
             validate_and_save(&cfg)?;
@@ -159,14 +156,14 @@ fn edit_output(cfg: &mut Config) -> Result<()> {
 }
 
 fn edit_behavior(cfg: &mut Config) -> Result<()> {
-    cfg.behavior.auto_confirm = Confirm::new()
-        .with_prompt("auto_confirm: write backups without asking (needed for cron)?")
-        .default(cfg.behavior.auto_confirm)
-        .interact()?;
-    cfg.behavior.warn_on_duplicate_clones = Confirm::new()
-        .with_prompt("warn_on_duplicate_clones?")
-        .default(cfg.behavior.warn_on_duplicate_clones)
-        .interact()?;
+    cfg.behavior.auto_confirm = ui::confirm(
+        "auto_confirm: write backups without asking (needed for cron)?",
+        cfg.behavior.auto_confirm,
+    )?;
+    cfg.behavior.warn_on_duplicate_clones = ui::confirm(
+        "warn_on_duplicate_clones?",
+        cfg.behavior.warn_on_duplicate_clones,
+    )?;
     Ok(())
 }
 
@@ -266,13 +263,13 @@ fn edit_personal(cfg: &mut Config, home: &Path) -> Result<()> {
         total.files,
         human_size(total.bytes)
     );
-    let go = Confirm::new()
-        .with_prompt(format!(
+    let go = ui::confirm(
+        &format!(
             "This will add {} to your backup. Continue?",
             human_size(total.bytes)
-        ))
-        .default(false)
-        .interact()?;
+        ),
+        false,
+    )?;
     if !go {
         println!("Personal files settings unchanged.");
         return Ok(());
@@ -350,10 +347,10 @@ fn scan_label(s: &FolderScan) -> String {
 
 fn ask_size_cap(current: u64) -> Result<u64> {
     const MB: u64 = 1024 * 1024;
-    let wants_cap = Confirm::new()
-        .with_prompt("Skip individual files above a size limit (e.g. huge video exports)?")
-        .default(current > 0)
-        .interact()?;
+    let wants_cap = ui::confirm(
+        "Skip individual files above a size limit (e.g. huge video exports)?",
+        current > 0,
+    )?;
     if !wants_cap {
         return Ok(0);
     }
