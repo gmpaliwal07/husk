@@ -13,7 +13,7 @@
 //! KNOWN LIMITATION: the header is NOT covered by the signature, so tampering
 //! with it can't change what gets decrypted, only whether the compat check passes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -31,9 +31,11 @@ use walkdir::WalkDir;
 use crate::archive::gitwork;
 use crate::archive::staging::Staging;
 use crate::config::Excludes;
-use crate::discovery::{self, git_raw, is_skipped, DotfileEntry, FileEntry, GitRepoEntry};
+use crate::discovery::{
+    self, git_raw, is_skipped_in_dotfiles, DotfileEntry, FileEntry, GitRepoEntry,
+};
 use crate::os_detect::OsInfo;
-use crate::ui::{short_path, Progress};
+use crate::ui::{plural, short_path, Progress};
 
 pub const MAGIC: &[u8; 4] = b"HUSK";
 pub const FORMAT_VERSION: u8 = 2;
@@ -591,10 +593,18 @@ impl<W: Write> Archive<W> {
         if !is_dir {
             return self.add_path(src, &base, warnings);
         }
+        let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
         let walker = WalkDir::new(src)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !is_skipped(e));
+            .filter_entry(|e| {
+                let skip = is_skipped_in_dotfiles(e);
+                if skip {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    *skipped.entry(name).or_default() += 1;
+                }
+                !skip
+            });
         for entry in walker {
             match entry {
                 Ok(e) if !e.file_type().is_dir() => {
@@ -604,6 +614,18 @@ impl<W: Write> Archive<W> {
                 Ok(_) => {}
                 Err(e) => warnings.push(format!("skipped entry under {}: {e}", src.display())),
             }
+        }
+        skipped.remove("__pycache__");
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped
+                .iter()
+                .map(|(name, n)| format!("{name} ({})", plural(*n, "folder", "folders")))
+                .collect();
+            warnings.push(format!(
+                "{}: not saved: {}",
+                short_path(src),
+                names.join(", ")
+            ));
         }
         Ok(())
     }
@@ -848,6 +870,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let dotfile = dir.join(".testrc");
         fs::write(&dotfile, "export SECRET_MARKER=1\n").unwrap();
+        let conf = dir.join("nvim");
+        for sub in ["vendor", "target", ".git", "node_modules"] {
+            fs::create_dir_all(conf.join(sub)).unwrap();
+            fs::write(conf.join(sub).join("f"), "x").unwrap();
+        }
 
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let identity = age::x25519::Identity::generate();
@@ -860,10 +887,16 @@ mod tests {
         };
         let sel = Selection {
             packages: vec!["foo".into()],
-            dotfiles: vec![DotfileEntry {
-                path: dotfile.clone(),
-                size_bytes: 23,
-            }],
+            dotfiles: vec![
+                DotfileEntry {
+                    path: dotfile.clone(),
+                    size_bytes: 23,
+                },
+                DotfileEntry {
+                    path: conf.clone(),
+                    size_bytes: 2,
+                },
+            ],
             repos: vec![],
             compose_files: vec![],
             env_files: vec![],
@@ -878,7 +911,9 @@ mod tests {
         };
         fs::write(dir.join("photo.jpg"), b"jpeg").unwrap();
         let out = dir.join("t.husk");
-        write(&out, &os, &sel, &signing, &identity.to_public()).unwrap();
+        let report = write(&out, &os, &sel, &signing, &identity.to_public()).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].ends_with("not saved: .git (1 folder), node_modules (1 folder)"));
 
         let parsed = read_signed_sections(&out).unwrap();
         let sig = Signature::from_bytes(&parsed.signature);
@@ -903,9 +938,14 @@ mod tests {
         let mut archive = tar::Archive::new(zstd::Decoder::new(reader).unwrap());
         let mut found = false;
         let mut found_personal = false;
+        let mut from_conf = Vec::new();
+        let conf_prefix = format!("dotfiles/{}/", sanitize_path(&conf));
         for entry in archive.entries().unwrap() {
             let mut entry = entry.unwrap();
             let name = entry.path().unwrap().to_string_lossy().into_owned();
+            if let Some(rel) = name.strip_prefix(&conf_prefix) {
+                from_conf.push(rel.to_string());
+            }
             if name == format!("personal/{}/photo.jpg", sanitize_path(&dir)) {
                 found_personal = true;
             }
@@ -916,6 +956,8 @@ mod tests {
                 found = true;
             }
         }
+        from_conf.sort();
+        assert_eq!(from_conf, ["target/f", "vendor/f"]);
         assert!(found, "dotfile missing from decrypted payload");
         assert_eq!(manifest.personal_files.len(), 1);
         assert!(

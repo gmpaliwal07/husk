@@ -21,6 +21,10 @@ pub(crate) const SKIP_DIRS: [&str; 6] = [
     ".git",
 ];
 
+/// Left out of dotfile folders. Shorter than `SKIP_DIRS`: a `vendor` or `target` folder there
+/// is usually the user's own config, not build output.
+const DOTFILE_SKIP_DIRS: [&str; 4] = ["node_modules", ".venv", "__pycache__", ".git"];
+
 const HOME_NOISE_EXTRA: [&str; 9] = [
     "Downloads",
     "Desktop",
@@ -239,6 +243,15 @@ pub(crate) fn is_skipped(entry: &DirEntry) -> bool {
             .is_some_and(|name| SKIP_DIRS.contains(&name))
 }
 
+pub(crate) fn is_skipped_in_dotfiles(entry: &DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_dir()
+        && entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| DOTFILE_SKIP_DIRS.contains(&name))
+}
+
 fn scan_root(
     root: &Path,
     opts: &DiscoveryOptions,
@@ -359,7 +372,7 @@ fn dir_or_file_size(path: &Path) -> u64 {
     WalkDir::new(path)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_skipped(e))
+        .filter_entry(|e| !is_skipped_in_dotfiles(e))
         .filter_map(Result::ok)
         .take(SIZE_ENTRY_CAP)
         .filter(|e| e.file_type().is_file())
