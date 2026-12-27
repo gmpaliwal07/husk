@@ -216,9 +216,19 @@ fn summary(app: &App, p: &Palette) -> Vec<Line<'static>> {
     if s.without_remote > 0 {
         context.push(format!("{} without a remote", s.without_remote));
     }
+    if s.other > 0 {
+        context.push(format!("{} in other files", human_size(s.other)));
+    }
     lines.push(Line::styled(format!(" {}", context.join(", ")), p.muted));
     if let Some(problem) = &s.problem {
         lines.push(Line::styled(format!(" {problem}"), p.bad));
+    }
+    if let [first, rest @ ..] = s.notices.as_slice() {
+        let more = match rest.len() {
+            0 => String::new(),
+            n => format!(" (+{n} more in husk backup)"),
+        };
+        lines.push(Line::styled(format!(" {first}{more}"), p.warn));
     }
     lines
 }
@@ -231,8 +241,8 @@ fn resources(frame: &mut Frame, area: Rect, app: &mut App, p: &Palette) {
         (l, r)
     } else {
         let [l, r] = Layout::vertical([
-            Constraint::Min(6),
-            Constraint::Length(12.min(area.height / 2)),
+            Constraint::Min(5),
+            Constraint::Length(12.min(area.height.div_ceil(2))),
         ])
         .areas(area);
         (l, r)
@@ -427,6 +437,13 @@ fn ask(frame: &mut Frame, area: Rect, app: &App, p: &Palette) {
             Span::styled(if g.sensitive { "  sensitive" } else { "" }, p.warn),
         ]));
     }
+    let picked = app
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter(|i| i.picked);
+    let size = human_size(picked.filter_map(|i| i.size).sum());
+    lines.push(Line::raw(format!(" Size before compression: {size}")));
     lines.push(Line::raw(""));
     lines.push(Line::raw(" The next step asks where to save it."));
     lines.push(Line::from(vec![
@@ -461,6 +478,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("2 repos modified, 2 without a remote"));
+        assert!(text.contains("/srv/nas is a network drive"), "{text}");
         let text = screen(&mut App::new(true), 100, 30);
         assert!(text.contains("Looking for") && !text.contains("No unpushed"));
     }

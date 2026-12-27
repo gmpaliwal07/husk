@@ -1,6 +1,6 @@
 [package]
 name = "husk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Back up a Linux setup into one signed, encrypted file and restore it on a fresh install"

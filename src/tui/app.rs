@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 
 use super::Found;
-use crate::discovery::{human_size, AssetCatalog, GitRepoEntry, LocalBranch};
+use crate::discovery::{human_size, AssetCatalog, GitRepoEntry, LocalBranch, OtherFiles};
 use crate::ui::{plural, short_path};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub struct Summary {
     pub modified: u64,
     pub without_remote: u64,
     pub problem: Option<String>,
+    pub notices: Vec<String>,
+    pub other: u64,
 }
 
 pub struct Item {
@@ -100,7 +102,9 @@ impl App {
             Found::Failed(why) => self.scan = Scan::Failed(why),
             Found::Catalog(mut catalog) => {
                 // Sorted here, not in `groups`: ticks map back to the catalog by position.
-                catalog.git_repos.sort_by_key(|r| !has_unsaved_work(r));
+                catalog
+                    .git_repos
+                    .sort_by_key(|r| (r.optional.is_some(), !r.has_unsaved_work()));
                 if let Scan::Running(started) = self.scan {
                     self.scan = Scan::Done(started.elapsed());
                 }
@@ -287,12 +291,14 @@ impl App {
         keep(&mut c.dotfiles, ticks(3));
         keep(&mut c.software, ticks(4));
         keep(&mut c.packages.packages, ticks(5));
+        keep(&mut c.other, ticks(OTHER));
         c.packages.explicit_count = c.packages.packages.len();
         Some((c, left_out))
     }
 }
 
 const ENV: usize = 1;
+const OTHER: usize = 6;
 
 /// Order matters: `take_picks` maps groups back to the catalog by position.
 fn groups(c: &AssetCatalog) -> Vec<Group> {
@@ -341,13 +347,17 @@ fn groups(c: &AssetCatalog) -> Vec<Group> {
         if r.url_had_login {
             facts.push(("Login in URL", "will not be saved".into()));
         }
+        if let Some(why) = r.optional {
+            notes.push("not ticked".into());
+            facts.push(("Left out", why.reason().into()));
+        }
         let mut branches = r.branches.clone();
         branches.sort_by_key(|b| (!b.current, Reverse(b.local_commits)));
         Item {
             label: short_path(&r.path),
             note: notes.join(", "),
             size: r.has_uncommitted_changes.then_some(r.size_bytes),
-            picked: true,
+            picked: r.optional.is_none(),
             facts,
             branches,
         }
@@ -417,7 +427,37 @@ fn groups(c: &AssetCatalog) -> Vec<Group> {
                 })
                 .collect(),
         ),
+        group(
+            "Other files",
+            true,
+            c.other
+                .iter()
+                .map(|o| {
+                    let files = plural(o.scan.files.len() as u64, "file", "files");
+                    Item {
+                        label: short_path(&o.scan.folder),
+                        note: if o.ignored_by_git {
+                            "ignored by Git".into()
+                        } else {
+                            files.clone()
+                        },
+                        size: Some(o.scan.total_bytes),
+                        picked: false,
+                        facts: vec![("Files", files), ("What", other_kind(o).into())],
+                        branches: Vec::new(),
+                    }
+                })
+                .collect(),
+        ),
     ]
+}
+
+fn other_kind(o: &OtherFiles) -> &'static str {
+    if o.ignored_by_git {
+        "ignored by Git, not in its repo"
+    } else {
+        "outside every Git repo"
+    }
 }
 
 fn summary(c: &AssetCatalog) -> Summary {
@@ -432,11 +472,9 @@ fn summary(c: &AssetCatalog) -> Summary {
             .error
             .as_ref()
             .map(|e| format!("Package list unavailable: {e}")),
+        notices: c.notices.clone(),
+        other: c.other.iter().map(|o| o.scan.total_bytes).sum(),
     }
-}
-
-fn has_unsaved_work(r: &GitRepoEntry) -> bool {
-    r.has_uncommitted_changes || r.local_commits > 0 || r.stashes > 0
 }
 
 #[cfg(test)]
@@ -465,6 +503,7 @@ pub mod tests {
             worktree_of: None,
             size_bytes: 2048,
             duplicate_of: vec![],
+            optional: None,
         };
         let mut app = App::new(true);
         app.receive(Found::Catalog(Box::new(AssetCatalog {
@@ -485,6 +524,17 @@ pub mod tests {
                 size_bytes: 5,
             }],
             software: vec![],
+            other: vec![OtherFiles {
+                scan: crate::scan::folder_scan(
+                    "/srv/Documents".into(),
+                    vec![crate::personal::ScanFile {
+                        rel: "thesis.odt".into(),
+                        size_bytes: 2048,
+                    }],
+                ),
+                ignored_by_git: false,
+            }],
+            notices: vec!["/srv/nas is a network drive and was not checked".into()],
         })));
         app
     }
@@ -516,6 +566,20 @@ pub mod tests {
         assert!(c.env_files.is_empty());
         assert_eq!(left_out, [PathBuf::from("/srv/api/.env")]);
         assert_eq!(c.packages.packages.len(), 2);
+        assert!(c.other.is_empty(), "never saved unless ticked");
+    }
+
+    #[test]
+    fn optional_things_start_unticked_and_can_be_ticked() {
+        let mut app = sample();
+        let mut catalog = app.catalog.take().unwrap();
+        catalog.git_repos[0].optional = Some(crate::scan::Optional::OtherDrive);
+        app.receive(Found::Catalog(Box::new(catalog)));
+        assert_eq!(app.groups[0].items[1].label, "/srv/api");
+        assert!(!app.groups[0].items[1].picked);
+        press(&mut app, "jj G ");
+        let (c, _) = app.take_picks().unwrap();
+        assert_eq!((c.git_repos.len(), c.other.len()), (2, 1));
     }
 
     #[test]
@@ -526,11 +590,11 @@ pub mod tests {
         press(&mut app, " ");
         assert!(app.groups[5].items[0].picked && !app.groups[5].items[1].picked);
         press(&mut app, "\x1b");
-        assert_eq!(app.rows().len(), 8);
+        assert_eq!(app.rows().len(), 9);
         press(&mut app, "/zzz\nj ");
         assert!(app.rows().is_empty());
         press(&mut app, "\x1b");
-        assert_eq!(app.rows().len(), 8);
+        assert_eq!(app.rows().len(), 9);
     }
 
     #[test]
@@ -540,6 +604,7 @@ pub mod tests {
         let first = &mut catalog.git_repos[0];
         (first.has_uncommitted_changes, first.local_commits) = (false, 0);
         first.stashes = 0;
+        first.remote_url = Some("https://example.invalid/api".into());
         app.receive(Found::Catalog(Box::new(catalog)));
         assert_eq!(app.groups[0].items[0].label, "/srv/website");
         press(&mut app, "j ");

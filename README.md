@@ -78,12 +78,21 @@ husk restore backup.husk --target-root /tmp/try
 
 | What | Details |
 |---|---|
-| **Git repos** | Uncommitted changes, untracked files, stashes, local branches, and commits your remote doesn't have. Repos with no remote are saved in full. |
+| **Git repos** | Uncommitted changes, untracked files, stashes, local branches, and commits your remote doesn't have. Repos with no remote are saved in full. Found in any folder, at any depth. |
 | **Packages** | The ones you installed yourself, from `pacman` or `apt` |
 | **Dotfiles** | Shell, Git, Neovim, Vim, tmux and SSH client config, plus any you add |
 | **Project files** | `.env` and Docker Compose files, even when Git ignores them |
 | **App settings** | VS Code, GNOME, Flatpak, oh-my-zsh, terminals, JetBrains IDEs, `npm -g`, `pipx`, `cargo install` and more |
-| **Personal folders** | Off by default, with size limits. Use `husk backup` for these. |
+| **Other files** | Off by default. Husk lists every other folder and the files Git ignores, with sizes. Tick what you want. |
+
+### Where it looks
+
+Husk searches your whole home folder, so it doesn't matter how you organise it. Whatever it finds and won't save, it tells you:
+
+- **Repos inside hidden app folders or on other drives** are listed but not ticked.
+- **Network drives, damaged repos and unreadable folders** are named.
+- **Caches, `node_modules` and build output** are skipped, since they can be made again.
+- **Hidden settings Husk doesn't know** are not listed. Add them under Extra dotfiles in `husk configure`.
 
 Husk doesn't look for browser passwords, cookies, or SSH and GPG private keys. It does save `.env` files, untracked files and any folders you add, and those can hold secrets.
 

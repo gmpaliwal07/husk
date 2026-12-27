@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::archive::format::{self, EnvLeftOut, Selection};
 use crate::config::{self, Categories, Config, Resolved};
-use crate::discovery::{self, human_size, AssetCatalog, DiscoveryOptions};
+use crate::discovery::{self, human_size, AssetCatalog, DiscoveryOptions, GitRepoEntry};
 use crate::keys::{self, KeyPaths};
 use crate::os_detect::{self, OsInfo};
 use crate::personal::{self, FolderScan};
@@ -50,13 +50,24 @@ pub fn run(args: Args) -> Result<()> {
     let resolved = cfg.resolve(&home)?;
     check_can_prompt(&cfg, interactive, first_run)?;
 
-    let catalog = discover(&resolved, &cfg, &os, &home, interactive)?;
+    let mut catalog = discover(&resolved, &cfg, &os, &home, interactive);
+    let (optional, repos) = catalog
+        .git_repos
+        .into_iter()
+        .partition(|r| r.optional.is_some());
+    catalog.git_repos = repos;
     let included = if first_run {
         [true; 6]
     } else {
         cfg.categories.to_array()
     };
     print_overview(&catalog, &cfg, included, args.verbose);
+    print_not_saved(
+        &catalog,
+        &optional,
+        &resolved.personal_folders,
+        args.verbose,
+    );
 
     let mut personal = plan_personal(&cfg, &resolved);
     let chosen = choose_categories(&catalog, included, interactive)?;
@@ -150,6 +161,21 @@ pub fn run_picked(catalog: AssetCatalog, env_left_out: Vec<PathBuf>) -> Result<(
     let cfg = Config::load()?.unwrap_or_default();
     let resolved = cfg.resolve(&home)?;
 
+    let picked: Vec<FolderScan> = catalog.other.into_iter().map(|o| o.scan).collect();
+    let cap = cfg.personal_files.max_file_bytes;
+    let personal = personal::select_files(&picked, cap);
+    let skipped = personal::sum_capped(&picked, cap);
+    if skipped.skipped_files > 0 {
+        eprintln!(
+            "{}",
+            Style::stderr().warning(&format!(
+                "{} over your size limit will NOT be saved ({})",
+                ui::plural(skipped.skipped_files as u64, "file", "files"),
+                human_size(skipped.skipped_bytes)
+            ))
+        );
+    }
+
     let input = ui::ask("Save backup as", "./backup.husk")?;
     let out_path = config::expand_tilde(&input, &home);
     confirm_write(&out_path, &cfg, true)?;
@@ -164,7 +190,7 @@ pub fn run_picked(catalog: AssetCatalog, env_left_out: Vec<PathBuf>) -> Result<(
         env_files: catalog.env_files,
         env_left_out: EnvLeftOut::These(env_left_out),
         excludes: resolved.excludes.clone(),
-        personal: Vec::new(),
+        personal,
         software: capture_software(&catalog.software, &|_| true),
     };
     let report = format::write(&out_path, &os, &selection, &signing_key, &recipient)?;
@@ -382,54 +408,26 @@ pub fn discover(
     os: &OsInfo,
     home: &Path,
     interactive: bool,
-) -> Result<AssetCatalog> {
+) -> AssetCatalog {
     let style = Style::stderr();
-    let mut roots = discovery::dev_roots(home);
-    for extra in &resolved.extra_scan_roots {
-        if extra.is_dir() {
-            if !roots.contains(extra) {
-                roots.push(extra.clone());
-            }
-        } else {
-            eprintln!(
-                "{}",
-                style.warning(&format!(
-                    "extra_scan_roots entry {} is not a directory; skipped",
-                    ui::short_path(extra)
-                ))
-            );
-        }
+    for extra in resolved.extra_scan_roots.iter().filter(|p| !p.is_dir()) {
+        eprintln!(
+            "{}",
+            style.warning(&format!(
+                "extra_scan_roots entry {} is not a directory; skipped",
+                ui::short_path(extra)
+            ))
+        );
     }
-    if roots.is_empty() {
-        if interactive {
-            eprintln!(
-                "None of the common dev directories exist under {}.",
-                home.display()
-            );
-            let input = ui::ask("Folder to scan for projects", "")?;
-            let path = config::expand_tilde(&input, home);
-            if !path.is_dir() {
-                bail!("{} is not a directory", path.display());
-            }
-            roots.push(path);
-        } else {
-            eprintln!("No common dev directories found; checking repositories in ~ only.");
-        }
-    }
-
-    let mut scanned = vec!["~".to_string()];
-    scanned.extend(roots.iter().map(|r| ui::short_path(r)));
-    eprintln!(
-        "{}",
-        style.stage(&format!("Scanning {} ...", scanned.join(", ")))
-    );
+    eprintln!("{}", style.stage("Looking through your home folder ..."));
     let opts = DiscoveryOptions {
+        extra_roots: resolved.extra_scan_roots.clone(),
         exclude_repos: resolved.exclude_repos.clone(),
         excludes: resolved.excludes.clone(),
         extra_dotfiles: resolved.extra_dotfiles.clone(),
         skip_repos: !cfg.categories.git_repos && !interactive,
     };
-    Ok(discovery::discover_assets(home, os, &roots, &opts))
+    discovery::discover_assets(home, os, &opts)
 }
 
 const CATEGORY_LABELS: [&str; 6] = [
@@ -639,7 +637,6 @@ pub fn print_overview(c: &AssetCatalog, cfg: &Config, included: [bool; 6], verbo
                 ui::plural(stashes as u64, "stash", "stashes")
             );
         }
-        eprintln!("Files that Git ignores are not saved, except .env files.");
         let logins = c.git_repos.iter().filter(|r| r.url_had_login).count();
         if logins > 0 {
             let n = ui::plural(logins as u64, "remote URL contains", "remote URLs contain");
@@ -661,6 +658,73 @@ pub fn print_overview(c: &AssetCatalog, cfg: &Config, included: [bool; 6], verbo
         eprintln!("Use --verbose to list every item.");
     }
     eprintln!();
+}
+
+/// Everything found that this backup leaves out, so nothing is lost without a word.
+fn print_not_saved(
+    c: &AssetCatalog,
+    optional: &[GitRepoEntry],
+    personal_folders: &[PathBuf],
+    verbose: bool,
+) {
+    let style = Style::stderr();
+    for n in &c.notices {
+        eprintln!("{}", style.warning(n));
+    }
+    let (work, copies): (Vec<_>, Vec<_>) = optional.iter().partition(|r| r.has_unsaved_work());
+    let other: Vec<_> = c
+        .other
+        .iter()
+        .filter(|o| {
+            !personal_folders
+                .iter()
+                .any(|p| o.scan.folder.starts_with(p))
+        })
+        .collect();
+    if optional.is_empty() && other.is_empty() {
+        return;
+    }
+    eprintln!("{}", style.stage("Found, but NOT in this backup"));
+    for r in &work {
+        let why = r.optional.map_or("", |o| o.reason());
+        eprintln!(
+            "    {}  {}",
+            style.path(&ui::fit(&ui::short_path(&r.path), 44)),
+            style.changed(&format!("Git repo with work only here, {why}"))
+        );
+    }
+    let shown = if verbose { other.len() } else { 8 };
+    for o in other.iter().take(shown) {
+        eprintln!(
+            "    {}  {:>9}   {}{}",
+            style.path(&ui::fit(&ui::short_path(&o.scan.folder), 44)),
+            human_size(o.scan.total_bytes),
+            ui::plural(o.scan.files.len() as u64, "file", "files"),
+            if o.ignored_by_git {
+                " ignored by Git"
+            } else {
+                ""
+            }
+        );
+    }
+    if other.len() > shown {
+        let rest = &other[shown..];
+        eprintln!(
+            "    and {} ({}); --verbose lists them",
+            ui::plural(rest.len() as u64, "more folder", "more folders"),
+            human_size(rest.iter().map(|o| o.scan.total_bytes).sum())
+        );
+    }
+    if !copies.is_empty() {
+        eprintln!(
+            "    {} with nothing unsaved, in tool folders or on other drives",
+            ui::plural(copies.len() as u64, "Git repo", "Git repos")
+        );
+        if verbose {
+            copies.iter().for_each(|r| print_file(&r.path, None));
+        }
+    }
+    eprintln!("Run `husk` to tick any of these. Other hidden settings: Extra dotfiles in `husk configure`.\n");
 }
 
 fn print_details(c: &AssetCatalog, show_duplicates: bool) {

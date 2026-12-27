@@ -261,8 +261,8 @@ impl Config {
              software = {}\n\
              \n\
              [paths]\n\
-             # Extra directories scanned (depth 4) for repos, compose and .env files,\n\
-             # in addition to ~/code ~/dev ~/projects ~/Documents ~/src and $HOME depth 1.\n\
+             # Your home folder is always searched. Add folders outside it, or inside a hidden\n\
+             # folder, to have their repos, compose and .env files saved too.\n\
              extra_scan_roots = {}\n\
              # Extra files or directories always included as dotfiles.\n\
              extra_dotfiles = {}\n\

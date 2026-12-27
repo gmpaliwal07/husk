@@ -1,41 +1,20 @@
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::config::Excludes;
 use crate::os_detect::OsInfo;
+use crate::personal::{FolderScan, ScanFile};
+use crate::scan::{self, Optional};
 
-const DEV_DIR_NAMES: &[&str] = &["code", "dev", "projects", "Documents", "src"];
-
-const MAX_DEPTH: usize = 4;
-
-pub(crate) const SKIP_DIRS: [&str; 6] = [
-    "node_modules",
-    "target",
-    ".venv",
-    "__pycache__",
-    "vendor",
-    ".git",
-];
-
-/// Left out of dotfile folders. Shorter than `SKIP_DIRS`: a `vendor` or `target` folder there
-/// is usually the user's own config, not build output.
+/// Left out of dotfile folders.
 const DOTFILE_SKIP_DIRS: [&str; 4] = ["node_modules", ".venv", "__pycache__", ".git"];
-
-const HOME_NOISE_EXTRA: [&str; 9] = [
-    "Downloads",
-    "Desktop",
-    "Music",
-    "Pictures",
-    "Videos",
-    "Public",
-    "Templates",
-    "snap",
-    "go",
-];
 
 /// Cap on entries visited when estimating a single directory's size.
 const SIZE_ENTRY_CAP: usize = 100_000;
@@ -51,14 +30,41 @@ const KNOWN_DOTFILES: [&str; 8] = [
     ".tmux.conf",
 ];
 
-const COMPOSE_NAMES: [&str; 4] = [
-    "docker-compose.yml",
-    "docker-compose.yaml",
-    "compose.yml",
-    "compose.yaml",
+/// Ignored files under these names can be made again, so they are not offered.
+const GENERATED: [&str; 30] = [
+    "node_modules",
+    "bower_components",
+    "target",
+    "vendor",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".vite",
+    ".gradle",
+    ".terraform",
+    ".eggs",
+    ".git",
+    ".DS_Store",
+    "tsconfig.tsbuildinfo",
+    "next-env.d.ts",
+    ".eslintcache",
 ];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct AssetCatalog {
     pub packages: PackageSummary,
     pub dotfiles: Vec<DotfileEntry>,
@@ -66,6 +72,17 @@ pub struct AssetCatalog {
     pub docker_compose: Vec<PathBuf>,
     pub env_files: Vec<FileEntry>,
     pub software: Vec<crate::apps::SoftwareFound>,
+    /// Files nothing above covers. Not saved unless the user picks them.
+    pub other: Vec<OtherFiles>,
+    /// Places that could not be checked, in words.
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct OtherFiles {
+    pub scan: FolderScan,
+    /// The folder is a repo and these are the files its Git ignores.
+    pub ignored_by_git: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +116,17 @@ pub struct GitRepoEntry {
     pub worktree_of: Option<PathBuf>,
     pub size_bytes: u64,
     pub duplicate_of: Vec<PathBuf>,
+    /// Set when this repo is only saved if the user picks it.
+    pub optional: Option<Optional>,
+}
+
+impl GitRepoEntry {
+    pub fn has_unsaved_work(&self) -> bool {
+        self.has_uncommitted_changes
+            || self.local_commits > 0
+            || self.stashes > 0
+            || self.remote_url.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,17 +143,10 @@ pub struct FileEntry {
     pub size_bytes: u64,
 }
 
-/// Existing common dev directories under `home`.
-pub fn dev_roots(home: &Path) -> Vec<PathBuf> {
-    DEV_DIR_NAMES
-        .iter()
-        .map(|name| home.join(name))
-        .filter(|p| p.is_dir())
-        .collect()
-}
-
 #[derive(Default)]
 pub struct DiscoveryOptions {
+    /// Folders to treat like the home folder.
+    pub extra_roots: Vec<PathBuf>,
     pub exclude_repos: Vec<PathBuf>,
     /// Globs excluded from untracked-file and .env discovery.
     pub excludes: Excludes,
@@ -133,114 +154,144 @@ pub struct DiscoveryOptions {
     pub skip_repos: bool,
 }
 
-impl DiscoveryOptions {
-    fn repo_excluded(&self, path: &Path) -> bool {
-        self.exclude_repos.iter().any(|x| path.starts_with(x))
-    }
-}
-
 /// Canonicalizes a path, falling back to the path itself if that fails.
 fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub fn discover_assets(
-    home: &Path,
-    os: &OsInfo,
-    scan_roots: &[PathBuf],
-    opts: &DiscoveryOptions,
-) -> AssetCatalog {
-    let mut git_repos = Vec::new();
-    let mut docker_compose = Vec::new();
-    let mut env_files = Vec::new();
-    let seen_roots = scan_unique_roots(
-        scan_roots,
-        opts,
-        &mut git_repos,
-        &mut docker_compose,
-        &mut env_files,
-    );
-
-    scan_home_level(
+pub fn discover_assets(home: &Path, os: &OsInfo, opts: &DiscoveryOptions) -> AssetCatalog {
+    let found = scan::scan(
         home,
-        &seen_roots,
-        opts,
-        &mut git_repos,
-        &mut docker_compose,
-        &mut env_files,
+        &scan::Options {
+            extra_roots: &opts.extra_roots,
+            exclude_repos: &opts.exclude_repos,
+            excludes: &opts.excludes,
+        },
     );
+    let mut other: Vec<OtherFiles> = found
+        .loose
+        .into_iter()
+        .map(|scan| OtherFiles {
+            scan,
+            ignored_by_git: false,
+        })
+        .collect();
 
-    git_repos.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut git_repos = Vec::new();
+    if !opts.skip_repos {
+        for (repo, ignored) in inspect_all(&found.repos, &opts.excludes) {
+            git_repos.push(repo);
+            other.extend(ignored.map(|scan| OtherFiles {
+                scan,
+                ignored_by_git: true,
+            }));
+        }
+    }
     mark_worktrees(&mut git_repos);
     mark_duplicates(&mut git_repos);
-    docker_compose.sort();
-    env_files.sort_by(|a, b| a.path.cmp(&b.path));
+    other.sort_by_key(|o| std::cmp::Reverse(o.scan.total_bytes));
 
+    let env_files = found.env_files.into_iter().map(|path| FileEntry {
+        size_bytes: fs::metadata(&path).map_or(0, |m| m.len()),
+        path,
+    });
     AssetCatalog {
         packages: discover_packages(&os.package_manager),
         dotfiles: discover_dotfiles(home, &opts.extra_dotfiles),
         git_repos,
-        docker_compose,
-        env_files,
+        docker_compose: found.compose,
+        env_files: env_files.collect(),
         software: crate::apps::detect_present(),
+        other,
+        notices: found.notices,
     }
 }
 
-fn scan_unique_roots(
-    scan_roots: &[PathBuf],
-    opts: &DiscoveryOptions,
-    git_repos: &mut Vec<GitRepoEntry>,
-    docker_compose: &mut Vec<PathBuf>,
-    env_files: &mut Vec<FileEntry>,
-) -> Vec<PathBuf> {
-    let mut seen_roots: Vec<PathBuf> = Vec::new();
-    for root in scan_roots {
-        let canonical = canonical_or_self(root);
-        if seen_roots.iter().any(|s| canonical.starts_with(s)) {
-            continue;
+/// Runs Git for several repos at once; the result keeps the order of `repos`.
+fn inspect_all(
+    repos: &[(PathBuf, Option<Optional>)],
+    excludes: &Excludes,
+) -> Vec<(GitRepoEntry, Option<FolderScan>)> {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((path, optional)) = repos.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let mut repo = inspect_repo(path, excludes);
+            repo.optional = *optional;
+            let ignored = match optional {
+                None => ignored_files(path, excludes),
+                Some(_) => None,
+            };
+            done.push((repo, ignored));
         }
-        seen_roots.push(canonical);
-        scan_root(root, opts, git_repos, docker_compose, env_files);
-    }
-    seen_roots
-}
-
-/// Repos directly under `home` get the same scan as the dev roots; other folders are left alone.
-fn scan_home_level(
-    home: &Path,
-    scanned_roots: &[PathBuf],
-    opts: &DiscoveryOptions,
-    repos: &mut Vec<GitRepoEntry>,
-    compose: &mut Vec<PathBuf>,
-    env_files: &mut Vec<FileEntry>,
-) {
-    let Ok(entries) = fs::read_dir(home) else {
-        return;
+        done
     };
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type().is_ok_and(|t| t.is_dir())
-            || name.starts_with('.')
-            || SKIP_DIRS.contains(&name.as_str())
-            || HOME_NOISE_EXTRA.contains(&name.as_str())
-        {
-            continue;
-        }
-        let path = entry.path();
-        let canonical = canonical_or_self(&path);
-        let already_covered = scanned_roots.iter().any(|r| canonical.starts_with(r));
-        if !already_covered && !opts.repo_excluded(&path) && path.join(".git").exists() {
-            scan_root(&path, opts, repos, compose, env_files);
-        }
-    }
+    let mut all: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    all.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    all
 }
 
-pub(crate) fn is_skipped(entry: &DirEntry) -> bool {
-    entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| SKIP_DIRS.contains(&name))
+/// Files Git ignores that nothing else saves, such as a local database.
+fn ignored_files(repo: &Path, excludes: &Excludes) -> Option<FolderScan> {
+    let list = git_raw(
+        repo,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
+    let generated = |p: &Path| {
+        p.iter().any(|c| {
+            c.to_str()
+                .is_some_and(|c| GENERATED.contains(&c) || c.ends_with(".pyc"))
+        })
+    };
+    let mut files = Vec::new();
+    for name in list.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let rel = Path::new(OsStr::from_bytes(name));
+        if generated(rel) {
+            continue;
+        }
+        // Follows no links, and yields just the file itself when `rel` is one.
+        let walker = WalkDir::new(repo.join(rel)).into_iter().filter_entry(|e| {
+            !(e.file_type().is_dir()
+                && (e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| GENERATED.contains(&n))
+                    || e.path().join(".git").exists()
+                    || e.path().join("pyvenv.cfg").exists()
+                    || e.path().join("CACHEDIR.TAG").exists()))
+        });
+        for e in walker.filter_map(Result::ok) {
+            let rel = e.path().strip_prefix(repo).unwrap_or(e.path());
+            let name = e.file_name().to_string_lossy();
+            if e.file_type().is_dir()
+                || generated(rel)
+                || is_env_file(&name)
+                || scan::COMPOSE_NAMES.contains(&name.as_ref())
+                || excludes.matches(rel, e.path())
+            {
+                continue;
+            }
+            files.push(ScanFile {
+                rel: rel.to_path_buf(),
+                size_bytes: e.metadata().map_or(0, |m| m.len()),
+            });
+        }
+    }
+    (!files.is_empty()).then(|| scan::folder_scan(repo.to_path_buf(), files))
 }
 
 pub(crate) fn is_skipped_in_dotfiles(entry: &DirEntry) -> bool {
@@ -250,51 +301,6 @@ pub(crate) fn is_skipped_in_dotfiles(entry: &DirEntry) -> bool {
             .file_name()
             .to_str()
             .is_some_and(|name| DOTFILE_SKIP_DIRS.contains(&name))
-}
-
-fn scan_root(
-    root: &Path,
-    opts: &DiscoveryOptions,
-    repos: &mut Vec<GitRepoEntry>,
-    compose: &mut Vec<PathBuf>,
-    env_files: &mut Vec<FileEntry>,
-) {
-    let walker = WalkDir::new(root)
-        .max_depth(MAX_DEPTH)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !is_skipped(e) && !opts.repo_excluded(e.path()));
-
-    for entry in walker.filter_map(Result::ok) {
-        if entry.file_type().is_dir() {
-            if !opts.skip_repos && entry.path().join(".git").exists() {
-                repos.push(inspect_repo(entry.path(), &opts.excludes));
-            }
-            continue;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let name = entry.file_name().to_string_lossy();
-        if COMPOSE_NAMES.contains(&name.as_ref()) {
-            compose.push(entry.path().to_path_buf());
-            continue;
-        }
-        if !is_env_file(&name) {
-            continue;
-        }
-
-        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
-        if opts.excludes.matches(rel, entry.path()) {
-            continue;
-        }
-        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        env_files.push(FileEntry {
-            path: entry.path().to_path_buf(),
-            size_bytes,
-        });
-    }
 }
 
 pub(crate) fn is_env_file(name: &str) -> bool {
@@ -397,9 +403,6 @@ fn git(repo: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn untracked_paths(status_z: &[u8]) -> Vec<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let mut tokens = status_z.split(|&b| b == 0).filter(|t| !t.is_empty());
     let mut paths = Vec::new();
 
@@ -525,6 +528,7 @@ fn inspect_repo(path: &Path, excludes: &Excludes) -> GitRepoEntry {
         worktree_of: None,
         size_bytes,
         duplicate_of: vec![],
+        optional: None,
     }
 }
 
@@ -589,29 +593,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repos_directly_under_home_are_scanned_for_env_and_compose_files() {
-        let home = std::env::temp_dir().join(format!("husk-home-scan-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(home.join("app/.git")).unwrap();
-        fs::create_dir_all(home.join("app/api")).unwrap();
-        fs::create_dir_all(home.join("not-a-repo")).unwrap();
-        for f in ["app/.env", "app/api/compose.yml", "not-a-repo/.env"] {
-            fs::write(home.join(f), "x").unwrap();
+    fn ignored_files_that_cannot_be_made_again_are_listed() {
+        let repo = std::env::temp_dir().join(format!("husk-ignored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        for f in [
+            "data/app.db",
+            "local.conf",
+            ".env",
+            "node_modules/a/i.js",
+            "data/build/out.o",
+            "tracked.txt",
+        ] {
+            fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
+            fs::write(repo.join(f), "x").unwrap();
         }
-        let scan = |skip_repos| {
-            let opts = DiscoveryOptions {
-                skip_repos,
-                ..Default::default()
-            };
-            let (mut repos, mut compose, mut env) = (vec![], vec![], vec![]);
-            scan_home_level(&home, &[], &opts, &mut repos, &mut compose, &mut env);
-            let env: Vec<PathBuf> = env.into_iter().map(|f| f.path).collect();
-            (repos.len(), compose, env)
-        };
-        let compose = vec![home.join("app/api/compose.yml")];
-        let env = vec![home.join("app/.env")];
-        assert_eq!(scan(false), (1, compose.clone(), env.clone()));
-        assert_eq!(scan(true), (0, compose, env), "independent of git_repos");
-        fs::remove_dir_all(&home).unwrap();
+        fs::write(
+            repo.join(".gitignore"),
+            "data\nlocal.conf\n.env\nnode_modules\n",
+        )
+        .unwrap();
+        assert!(git_raw(&repo, &["init", "-q"]).is_some());
+        let scan = ignored_files(&repo, &Excludes::default()).unwrap();
+        let names: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| f.rel.display().to_string())
+            .collect();
+        assert_eq!(names, ["data/app.db", "local.conf"]);
+        fs::remove_dir_all(&repo).unwrap();
     }
 }

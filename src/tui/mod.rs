@@ -103,19 +103,14 @@ fn scan(tx: &Sender<Found>) -> Result<()> {
         newest: newest_backup(folder),
     });
 
-    let mut roots = discovery::dev_roots(&home);
-    for extra in &resolved.extra_scan_roots {
-        if extra.is_dir() && !roots.contains(extra) {
-            roots.push(extra.clone());
-        }
-    }
     let opts = DiscoveryOptions {
+        extra_roots: resolved.extra_scan_roots.clone(),
         exclude_repos: resolved.exclude_repos.clone(),
         excludes: resolved.excludes.clone(),
         extra_dotfiles: resolved.extra_dotfiles.clone(),
         skip_repos: false,
     };
-    let catalog = discovery::discover_assets(&home, &os, &roots, &opts);
+    let catalog = discovery::discover_assets(&home, &os, &opts);
     let _ = tx.send(Found::Catalog(Box::new(catalog)));
     Ok(())
 }

@@ -26,7 +26,7 @@ pub fn run() -> Result<()> {
             let os = os_detect::detect()?;
             let mut cfg = Config::default();
             let resolved = cfg.resolve(&home)?;
-            let catalog = backup::discover(&resolved, &cfg, &os, &home, true)?;
+            let catalog = backup::discover(&resolved, &cfg, &os, &home, true);
             backup::print_overview(&catalog, &cfg, [true; 6], false);
             let chosen = backup::select_categories(&catalog, [true; 6])?;
             cfg.categories = Categories::from_array(chosen);
