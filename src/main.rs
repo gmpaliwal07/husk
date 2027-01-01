@@ -55,12 +55,16 @@ enum Command {
     Configure,
     /// Restore from a backup, after showing a plan
     Restore {
+        /// The backup to restore
         #[arg(value_name = "FILE")]
         path: PathBuf,
+        /// Restore even if the distro differs within the same family
         #[arg(long)]
         force: bool,
+        /// Write everything under this folder instead, and install nothing
         #[arg(long, value_name = "DIR")]
         target_root: Option<PathBuf>,
+        /// Do not install packages, apps or extensions
         #[arg(long)]
         skip_packages: bool,
         /// Restore only this: a path, an app, or packages, dotfiles, repos, compose, env, apps or
@@ -70,6 +74,7 @@ enum Command {
         /// Show what is in the backup and stop
         #[arg(long)]
         list: bool,
+        /// Check against this signing key instead of your own
         #[arg(long, value_name = "KEY")]
         pubkey: Option<String>,
     },

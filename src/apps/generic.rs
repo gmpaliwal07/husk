@@ -119,6 +119,12 @@ pub fn catalog() -> &'static [CatalogEntry] {
     })
 }
 
+/// Folders that some entry saves with everything in them.
+pub fn whole_dirs(home: &Path) -> Vec<PathBuf> {
+    let dirs = catalog().iter().flat_map(|e| &e.capture_dirs);
+    dirs.map(|d| expand_tilde(d, home)).collect()
+}
+
 pub fn handlers() -> Vec<Box<dyn AppHandler>> {
     catalog()
         .iter()

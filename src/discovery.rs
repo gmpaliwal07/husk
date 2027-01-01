@@ -169,6 +169,7 @@ pub fn discover_assets(home: &Path, os: &OsInfo, opts: &DiscoveryOptions) -> Ass
             extra_roots: &opts.extra_roots,
             exclude_repos: &opts.exclude_repos,
             excludes: &opts.excludes,
+            saved_by_apps: &crate::apps::generic::whole_dirs(home),
         },
     );
     let mut other: Vec<OtherFiles> = found
