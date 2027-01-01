@@ -2,7 +2,7 @@
 
 Notable changes for people who use Husk. Newest first.
 
-## Unreleased
+## 0.1.3 (2027-01-02)
 
 **Fixed: files with unwritten gaps, such as disk images, were not restored,** and Husk did not say so. Backups you already have contain them, and this version restores them.
 
