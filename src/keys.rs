@@ -14,6 +14,11 @@ const IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-";
 /// Comment line in `recipient.key` naming the key that signs the backups it decrypts.
 const SIGNER_PREFIX: &str = "# signing key: ";
 
+/// age recommends its post-quantum keys for new files. Husk stays with the classic kind for now,
+/// so that existing recovery keys and backups go on working.
+#[allow(deprecated)]
+pub type Recipient = age::x25519::Recipient;
+
 pub struct KeyPaths {
     pub dir: PathBuf,
     pub signing: PathBuf,
@@ -84,6 +89,7 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).context("cannot get random bytes from the system")?;
     let signing = SigningKey::from_bytes(&seed);
+    #[allow(deprecated)] // See `Recipient`.
     let identity = age::x25519::Identity::generate();
     let recipient = identity.to_public().to_string();
     let signing_pubkey_hex = to_hex(signing.verifying_key().as_bytes());
@@ -184,7 +190,7 @@ pub fn load_signing_key(paths: &KeyPaths) -> Result<SigningKey> {
 }
 
 /// The public age recipient to encrypt to. Prefers `recipient.pub`
-pub fn load_recipient(paths: &KeyPaths) -> Result<age::x25519::Recipient> {
+pub fn load_recipient(paths: &KeyPaths) -> Result<Recipient> {
     let missing = || {
         format!(
             "no age recipient found ({} or {}) run `husk keygen` first",
@@ -193,7 +199,7 @@ pub fn load_recipient(paths: &KeyPaths) -> Result<age::x25519::Recipient> {
         )
     };
     if let Ok(text) = fs::read_to_string(&paths.recipient) {
-        return age::x25519::Recipient::from_str(text.trim())
+        return Recipient::from_str(text.trim())
             .map_err(|e| anyhow::anyhow!("{} is invalid: {e}", paths.recipient.display()));
     }
     let text = fs::read_to_string(&paths.identity).with_context(missing)?;

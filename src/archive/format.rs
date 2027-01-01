@@ -178,7 +178,7 @@ pub fn write(
     os: &OsInfo,
     sel: &Selection,
     signing_key: &SigningKey,
-    recipient: &age::x25519::Recipient,
+    recipient: &crate::keys::Recipient,
 ) -> Result<WriteReport> {
     let mut warnings = Vec::new();
     let header_bytes = build_header_bytes(os)?;
@@ -259,7 +259,7 @@ fn assemble_husk_file(
     header_bytes: &[u8],
     manifest: &mut Manifest,
     sel: &Selection,
-    (signing_key, recipient): (&SigningKey, &age::x25519::Recipient),
+    (signing_key, recipient): (&SigningKey, &crate::keys::Recipient),
     (payload_tmp, out_tmp): (&Path, &Path),
     warnings: &mut Vec<String>,
 ) -> Result<(usize, u64, u64, WriteSizes)> {
@@ -341,7 +341,7 @@ fn length_prefixed(data: &[u8]) -> Vec<u8> {
 
 fn write_payload(
     file: File,
-    recipient: &age::x25519::Recipient,
+    recipient: &crate::keys::Recipient,
     sel: &Selection,
     warnings: &mut Vec<String>,
 ) -> Result<(usize, u64, u64, [u8; 32])> {
@@ -351,8 +351,9 @@ fn write_payload(
         len: 0,
     };
 
-    let encryptor = age::Encryptor::with_recipients(vec![Box::new(recipient.clone())])
-        .context("no age recipients")?;
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
+            .context("no age recipients")?;
     let age_stream = encryptor.wrap_output(&mut out)?;
     let encoder = zstd::Encoder::new(age_stream, ZSTD_LEVEL)?;
     let mut tar = Archive::new(encoder);
@@ -970,6 +971,7 @@ mod tests {
         }
 
         let signing = SigningKey::from_bytes(&[7u8; 32]);
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let os = OsInfo {
             os_family: "arch".into(),
@@ -1021,10 +1023,8 @@ mod tests {
         let payload = &raw[parsed.payload_offset as usize..];
         assert!(payload.starts_with(b"age-encryption.org/v1"));
         assert!(!payload.windows(13).any(|w| w == b"SECRET_MARKER"));
-        let decryptor = match age::Decryptor::new(payload).unwrap() {
-            age::Decryptor::Recipients(d) => d,
-            _ => panic!("expected recipient-encrypted payload"),
-        };
+        let decryptor = age::Decryptor::new(payload).unwrap();
+        assert!(!decryptor.is_scrypt(), "must be encrypted to a key");
         let reader = decryptor
             .decrypt(std::iter::once(&identity as &dyn age::Identity))
             .unwrap();

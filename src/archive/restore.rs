@@ -89,10 +89,10 @@ pub fn extract(
 ) -> Result<Vec<Member>> {
     let mut f = File::open(husk)?;
     f.seek(io::SeekFrom::Start(payload_offset))?;
-    let decryptor = match age::Decryptor::new(f).context("payload is not a valid age stream")? {
-        age::Decryptor::Recipients(d) => d,
-        _ => bail!("payload is not recipient-encrypted"),
-    };
+    let decryptor = age::Decryptor::new(f).context("payload is not a valid age stream")?;
+    if decryptor.is_scrypt() {
+        bail!("payload is not recipient-encrypted");
+    }
     let reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|e| anyhow!("cannot decrypt payload with this identity: {e}"))?;
