@@ -68,6 +68,15 @@ husk restore backup.husk
 
 Files it replaces are kept as `<name>.husk-backup-<time>`.
 
+Private repos need your login, which is not in the backup. Husk checks every remote first and tells you what to fix. If something still fails, run the same command again: it does only what is left.
+
+To restore just a part, name it. `--list` shows what there is:
+
+```bash
+husk restore backup.husk --list
+husk restore backup.husk --only ~/app --only dotfiles
+```
+
 To try it safely first, restore into a separate folder. This installs no packages:
 
 ```bash
@@ -83,6 +92,7 @@ husk restore backup.husk --target-root /tmp/try
 | **Dotfiles** | Shell, Git, Neovim, Vim, tmux and SSH client config, plus any you add |
 | **Project files** | `.env` and Docker Compose files, even when Git ignores them |
 | **App settings** | VS Code, GNOME, Flatpak, oh-my-zsh, terminals, JetBrains IDEs, `npm -g`, `pipx`, `cargo install` and more |
+| **AI sessions** | Off by default. Sessions and memory of Claude Code, Codex, Devin, Gemini, Copilot, opencode and Cursor, without logins. Tick them under App settings. |
 | **Other files** | Off by default. Husk lists every other folder and the files Git ignores, with sizes. Tick what you want. |
 
 ### Where it looks

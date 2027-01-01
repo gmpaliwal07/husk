@@ -120,7 +120,7 @@ pub fn advice(blocked: &[Blocked]) -> Vec<&'static str> {
     {
         tips.push("Other https remotes: set up a Git credential helper and sign in once.");
     }
-    if blocked.iter().any(|b| !web(b)) {
+    if blocked.iter().any(|b| !web(b) && b.url.contains('@')) {
         tips.push("ssh: add your key with `ssh-add`, and connect once with `ssh -T git@<host>`.");
     }
     tips.push("A private repo looks \"not found\" when you are not signed in.");
