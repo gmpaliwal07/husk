@@ -27,4 +27,4 @@ toml = "1.2"
 globset = "0.4"
 glob = "0.3"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-signal-hook = "0.3"
+signal-hook = "0.4"
