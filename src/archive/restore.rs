@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek};
+use std::io::{self, BufRead, Seek};
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::archive::format::{unsanitize_path, Manifest, RepoRecord};
 use crate::archive::gitwork::{self, GitWork};
 use crate::os_detect::OsInfo;
-use crate::ui::{safe_url, Style};
+use crate::ui::{safe_url, Progress, Style};
 
 pub struct Options {
     pub target_root: Option<PathBuf>,
@@ -80,6 +80,19 @@ pub struct Member {
     pub mode: u32,
 }
 
+struct Tracked<'a> {
+    inner: File,
+    progress: &'a mut Progress,
+}
+
+impl io::Read for Tracked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.progress.advance(n as u64);
+        Ok(n)
+    }
+}
+
 /// Decrypts the payload into `staging`; nothing is written outside it.
 pub fn extract(
     husk: &Path,
@@ -89,6 +102,13 @@ pub fn extract(
 ) -> Result<Vec<Member>> {
     let mut f = File::open(husk)?;
     f.seek(io::SeekFrom::Start(payload_offset))?;
+    let size = f.metadata()?.len().saturating_sub(payload_offset);
+    let mut progress = Progress::new(size);
+    progress.item("Decrypting the backup", size);
+    let f = Tracked {
+        inner: f,
+        progress: &mut progress,
+    };
     let decryptor = age::Decryptor::new(f).context("payload is not a valid age stream")?;
     if decryptor.is_scrypt() {
         bail!("payload is not recipient-encrypted");
@@ -104,7 +124,8 @@ pub fn extract(
         let name = entry.path()?.into_owned();
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
         match entry.header().entry_type() {
-            tar::EntryType::Regular => {
+            // Husk up to 0.1.2 stored files with gaps, such as disk images, as the second kind.
+            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
                 let dest = staging.join(i.to_string());
                 let mut out = OpenOptions::new()
                     .write(true)
@@ -216,11 +237,28 @@ fn same_content(source: &Source, target: &Path) -> bool {
             if !tm.is_file() {
                 return false;
             }
-            match (fs::read(p), fs::read(target)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            }
+            same_bytes(p, target).unwrap_or(false)
         }
+    }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (io::BufReader::new(a), io::BufReader::new(b));
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(x.len() == y.len());
+        }
+        a.consume(n);
+        b.consume(n);
     }
 }
 

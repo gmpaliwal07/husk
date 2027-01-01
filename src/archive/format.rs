@@ -100,6 +100,7 @@ pub struct FileRecord {
     pub size_bytes: u64,
 }
 
+#[derive(Default)]
 pub struct Selection {
     pub packages: Vec<String>,
     pub dotfiles: Vec<DotfileEntry>,
@@ -568,7 +569,32 @@ fn build_manifest(sel: &Selection) -> Manifest {
     }
 }
 
+/// Reads exactly `left` bytes, because the archive already states that size. A file that shrinks
+/// while it is read is filled up with zeros.
+struct Sized<'a> {
+    file: File,
+    left: u64,
+    missing: u64,
+    progress: &'a mut Progress,
+}
+
+impl Read for Sized<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = buf.len().min(self.left.try_into().unwrap_or(usize::MAX));
+        let mut n = self.file.read(&mut buf[..want])?;
+        if n == 0 {
+            buf[..want].fill(0);
+            self.missing += want as u64;
+            n = want;
+        }
+        self.left -= n as u64;
+        self.progress.advance(n as u64);
+        Ok(n)
+    }
+}
+
 struct Archive<W: Write> {
+    progress: Progress,
     tar: tar::Builder<W>,
     members: usize,
     bytes: u64,
@@ -579,6 +605,7 @@ impl<W: Write> Archive<W> {
         let mut tar = tar::Builder::new(w);
         tar.follow_symlinks(false);
         Archive {
+            progress: Progress::new(0),
             tar,
             members: 0,
             bytes: 0,
@@ -612,17 +639,39 @@ impl<W: Write> Archive<W> {
                 return Ok(());
             }
         };
+        let failed = || format!("failed to archive {}", src.display());
         if meta.is_file() {
-            if let Err(e) = File::open(src) {
-                warnings.push(format!("skipped {}: {e}", src.display()));
-                return Ok(());
+            let file = match File::open(src) {
+                Ok(f) => f,
+                Err(e) => {
+                    warnings.push(format!("skipped {}: {e}", src.display()));
+                    return Ok(());
+                }
+            };
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&meta);
+            let mut data = Sized {
+                file,
+                left: meta.len(),
+                missing: 0,
+                progress: &mut self.progress,
+            };
+            self.tar
+                .append_data(&mut header, name, &mut data)
+                .with_context(failed)?;
+            if data.missing > 0 {
+                warnings.push(format!(
+                    "{} got shorter while it was being saved; its end is missing",
+                    src.display()
+                ));
             }
-        } else if !meta.file_type().is_symlink() {
+        } else if meta.file_type().is_symlink() {
+            self.tar
+                .append_path_with_name(src, name)
+                .with_context(failed)?;
+        } else {
             return Ok(());
         }
-        self.tar
-            .append_path_with_name(src, name)
-            .with_context(|| format!("failed to archive {}", src.display()))?;
         self.members += 1;
         self.bytes += meta.len();
         Ok(())
@@ -882,35 +931,39 @@ impl<W: Write> Archive<W> {
     }
 
     fn add_selection(&mut self, sel: &Selection, warnings: &mut Vec<String>) -> Result<()> {
-        let total = sel.repos.len()
-            + sel.dotfiles.len()
-            + sel.env_files.len()
-            + sel.compose_files.len()
-            + sel.software.len()
-            + sel.personal.len();
-        let mut progress = Progress::new(total);
+        let size = |p: &PathBuf| fs::symlink_metadata(p).map_or(0, |m| m.len());
+        let app_size = |e: &crate::apps::AppConfigEntry| e.files.iter().map(size).sum::<u64>();
+        self.progress = Progress::new(
+            sel.repos.iter().map(|r| r.size_bytes).sum::<u64>()
+                + sel.dotfiles.iter().map(|d| d.size_bytes).sum::<u64>()
+                + sel.env_files.iter().map(|f| f.size_bytes).sum::<u64>()
+                + sel.compose_files.iter().map(size).sum::<u64>()
+                + sel.software.iter().map(app_size).sum::<u64>()
+                + sel.personal.iter().map(|p| p.size_bytes).sum::<u64>(),
+        );
         for repo in &sel.repos {
-            progress.step(&short_path(&repo.path));
+            self.progress.item(&short_path(&repo.path), repo.size_bytes);
             self.add_repo(repo, &sel.excludes, &sel.env_left_out, warnings)?;
         }
         for d in &sel.dotfiles {
-            progress.step(&short_path(&d.path));
+            self.progress.item(&short_path(&d.path), d.size_bytes);
             self.add_tree(&d.path, Path::new("dotfiles"), warnings)?;
         }
         for f in &sel.env_files {
-            progress.step(&short_path(&f.path));
+            self.progress.item(&short_path(&f.path), f.size_bytes);
             self.add_tree(&f.path, Path::new("env"), warnings)?;
         }
         for c in &sel.compose_files {
-            progress.step(&short_path(c));
+            self.progress.item(&short_path(c), size(c));
             self.add_tree(c, Path::new("compose"), warnings)?;
         }
         for entry in &sel.software {
-            progress.step(&entry.app);
+            self.progress.item(&entry.app, app_size(entry));
             self.add_software_entry(entry, warnings)?;
         }
         for p in &sel.personal {
-            progress.step(&short_path(&p.folder.join(&p.rel)));
+            self.progress
+                .item(&short_path(&p.folder.join(&p.rel)), p.size_bytes);
             self.add_personal_file(p, warnings)?;
         }
         Ok(())
@@ -971,8 +1024,7 @@ mod tests {
         }
 
         let signing = SigningKey::from_bytes(&[7u8; 32]);
-        #[allow(deprecated)]
-        let identity = age::x25519::Identity::generate();
+        let identity = crate::keys::test_identity();
         let os = OsInfo {
             os_family: "arch".into(),
             os_id: "test".into(),
@@ -1119,6 +1171,53 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_with_gaps_survive_a_backup() {
+        use std::io::{Seek, SeekFrom};
+        let staging = Staging::create().unwrap();
+        let src = staging.dir.join("disk.img");
+        let mut f = File::create(&src).unwrap();
+        f.seek(SeekFrom::Start(3 << 20)).unwrap();
+        f.write_all(b"end").unwrap();
+        f.set_len(5 << 20).unwrap();
+        drop(f);
+
+        let identity = crate::keys::test_identity();
+        let sel = Selection {
+            personal: vec![PersonalFile {
+                folder: staging.dir.clone(),
+                rel: "disk.img".into(),
+                size_bytes: 5 << 20,
+            }],
+            ..Selection::default()
+        };
+        let os = OsInfo {
+            os_family: "arch".into(),
+            os_id: "test".into(),
+            os_version: String::new(),
+            kernel_arch: "x86_64".into(),
+            package_manager: "pacman".into(),
+        };
+        let out = staging.dir.join("t.husk");
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        write(&out, &os, &sel, &signing, &identity.to_public()).unwrap();
+
+        let sections = read_signed_sections(&out).unwrap();
+        let unpacked = Staging::create().unwrap();
+        let members = crate::archive::restore::extract(
+            &out,
+            sections.payload_offset,
+            &identity,
+            &unpacked.dir,
+        )
+        .unwrap();
+        assert_eq!(members.len(), 1, "the file must not be dropped");
+        let crate::archive::restore::Source::File(got) = &members[0].source else {
+            panic!("expected a file");
+        };
+        assert!(fs::read(got).unwrap() == fs::read(&src).unwrap());
     }
 
     #[test]

@@ -3,8 +3,11 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+
+use crate::discovery::human_size;
 
 /// Styles text for one output stream; plain when piped, or when NO_COLOR is set.
 #[derive(Clone, Copy)]
@@ -210,57 +213,80 @@ fn format_picks(flags: &[bool]) -> String {
     }
 }
 
+/// Progress by bytes, so one large file does not look stuck.
 pub struct Progress {
-    total: usize,
-    done: usize,
+    total: u64,
+    /// Bytes of finished items.
+    before: u64,
+    /// Expected and handled bytes of the current item.
+    size: u64,
+    done: u64,
+    label: String,
+    drawn: Option<Instant>,
     active: bool,
 }
 
 impl Progress {
-    pub fn new(total: usize) -> Self {
+    pub fn new(total: u64) -> Self {
         let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
         Progress {
             total,
+            before: 0,
+            size: 0,
             done: 0,
+            label: String::new(),
+            drawn: None,
             active: std::io::stderr().is_terminal() && !dumb,
         }
     }
-    pub fn step(&mut self, label: &str) {
-        self.done += 1;
-        if self.active {
-            eprint!(
-                "\r{}\x1b[K",
-                progress_line(self.done, self.total, label, Style::stderr())
-            );
-            let _ = std::io::stderr().flush();
+    /// Starts the next item. Sizes are estimates; the previous item now counts in full.
+    pub fn item(&mut self, label: &str, size: u64) {
+        self.before += self.size;
+        self.size = size;
+        self.done = 0;
+        self.label = label.to_string();
+        self.draw();
+    }
+    pub fn advance(&mut self, bytes: u64) {
+        self.done += bytes;
+        self.draw();
+    }
+    fn position(&self) -> u64 {
+        self.before + self.done.min(self.size)
+    }
+    fn draw(&mut self) {
+        let recent = |t: Instant| t.elapsed() < Duration::from_millis(80);
+        if !self.active || self.drawn.is_some_and(recent) {
+            return;
         }
+        self.drawn = Some(Instant::now());
+        let line = progress_line(self.position(), self.total, &self.label, Style::stderr());
+        eprint!("\r{line}\x1b[K");
+        let _ = std::io::stderr().flush();
     }
 }
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        if self.active && self.done > 0 {
+        if self.drawn.is_some() {
             eprint!("\r\x1b[K");
             let _ = std::io::stderr().flush();
         }
     }
 }
 
-fn progress_line(done: usize, total: usize, label: &str, style: Style) -> String {
-    const BAR: usize = 20;
+fn progress_line(done: u64, total: u64, label: &str, style: Style) -> String {
+    const BAR: u64 = 20;
     let total = total.max(done).max(1);
-    let width = total.to_string().len();
-    // `done` counts the item being worked on, so it is not finished yet.
-    let finished = done - 1;
-    let filled = finished * BAR / total;
-    let count = format!("({done:>width$}/{total})");
+    let filled = done * BAR / total;
+    let count = format!("({} of {})", human_size(done), human_size(total));
     format!(
         "{} {} [{}{}] {}",
         style.paint("1;34", &count),
-        style.path(&fit(label, 78 - BAR - 9 - count.len())),
-        style.good(&"#".repeat(filled)),
-        style.dim(&"-".repeat(BAR - filled)),
-        style.bold(&format!("{:>3}%", finished * 100 / total))
+        style.path(&fit(label, 78 - BAR as usize - 9 - count.len())),
+        style.good(&"#".repeat(filled as usize)),
+        style.dim(&"-".repeat((BAR - filled) as usize)),
+        style.bold(&format!("{:>3}%", done * 100 / total))
     )
 }
 
@@ -374,10 +400,21 @@ mod tests {
     }
 
     #[test]
-    fn progress_fits_the_terminal() {
-        let line = progress_line(3, 1200, &"x".repeat(200), Style { color: false });
-        assert!(line.starts_with("(   3/1200) "));
+    fn progress_counts_bytes_and_fits_the_terminal() {
+        let plain = Style { color: false };
+        let line = progress_line(1 << 30, 4 << 30, &"x".repeat(200), plain);
+        assert!(line.starts_with("(1.0 GiB of 4.0 GiB) "), "{line}");
+        assert!(line.ends_with("[#####---------------]  25%"), "{line}");
         assert!(line.chars().count() <= 79, "{}", line.chars().count());
-        assert!(progress_line(1, 1, "a", Style { color: false }).ends_with("  0%"));
+        assert!(progress_line(0, 0, "a", plain).ends_with("  0%"));
+
+        let mut p = Progress::new(100);
+        p.item("big", 90);
+        p.advance(45);
+        assert_eq!(p.position(), 45);
+        p.advance(500);
+        assert_eq!(p.position(), 90, "never more than the item");
+        p.item("small", 10);
+        assert_eq!(p.position(), 90);
     }
 }

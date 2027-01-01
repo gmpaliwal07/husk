@@ -240,6 +240,12 @@ pub fn parse_verifying_key(hex: &str) -> Result<VerifyingKey> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // See `Recipient`.
+pub fn test_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
