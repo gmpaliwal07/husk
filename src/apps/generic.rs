@@ -197,6 +197,10 @@ fn login_set() -> &'static GlobSet {
 }
 
 fn is_login(path: &Path) -> bool {
+    // Notes and transcripts are never where a tool keeps its login, whatever they are called.
+    if path.extension().is_some_and(|e| e == "md" || e == "jsonl") {
+        return false;
+    }
     path.file_name()
         .is_some_and(|n| login_set().is_match(n.to_ascii_lowercase()))
 }
@@ -490,6 +494,11 @@ mod tests {
             // Larger than the limit for settings, in a project whose name looks like a secret.
             (".claude/projects/-home-me-token-app/1.jsonl", 6 << 20),
             (".claude/projects/-home-me-token-app/memory/MEMORY.md", 1),
+            // Contains "oauth".
+            (
+                ".claude/projects/-home-me-token-app/memory/no_coauthor.md",
+                1,
+            ),
             (".claude/CLAUDE.md", 1),
             (".codex/sessions/2027/01/01/rollout-1.jsonl", 1),
             (".codex/memories/a.md", 1),
