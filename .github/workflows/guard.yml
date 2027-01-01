@@ -1,0 +1,56 @@
+# Scans pull requests, master and all branches with sclone, and alerts the owner.
+#
+# This workflow can write issues and statuses, so it must never run code from a
+# pull request. It checks out master and downloads a fixed sclone release, checked
+# against its hash. A pull request is only downloaded and read by sclone. It starts
+# after "Tests", because GitHub always takes workflow_run workflows from master. If
+# "Tests" does not run, the required "Malware scan" status is missing and the pull
+# request cannot be merged.
+name: Malware guard
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+  push:
+    branches: [master]
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: guard-${{ github.event_name }}-${{ github.event.workflow_run.head_sha || github.ref }}
+
+jobs:
+  guard:
+    name: Scan with trusted code
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - name: Install sclone
+        run: |
+          gh release download "v$SCLONE_VERSION" --repo gmpaliwal07/sclone --pattern sclone-linux-x64.tar.gz --dir "$RUNNER_TEMP"
+          echo "$SCLONE_SHA256  $RUNNER_TEMP/sclone-linux-x64.tar.gz" | sha256sum --check --strict
+          mkdir -p "$HOME/.local/bin"
+          tar -C "$HOME/.local/bin" -xzf "$RUNNER_TEMP/sclone-linux-x64.tar.gz" sclone
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCLONE_VERSION: 0.2.1
+          SCLONE_SHA256: 9bb7b897e5d8541c997cb45dc39caebc1abf9ea2db346ece68d231a87af452a2
+      - name: Scan and alert
+        run: ./scripts/guard.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
