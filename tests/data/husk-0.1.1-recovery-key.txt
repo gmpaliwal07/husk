@@ -1,0 +1,5 @@
+# Made-up key for the test backup next to this file. It protects nothing.
+# husk recovery key. PRIVATE: this file decrypts and checks your backups.
+# public key: age1066cjtdpffdlnfhm8yf0jmt25vre6u3uvwe48hxhtula52npq94qaame5h
+# signing key: ea4a57a995d3c8d2d956aa2a6bc4884c3d04812eb83e4cc8a1cd3db018c2a6e8
+AGE-SECRET-KEY-1M8USED8LL6URLMAXGMMKVQF49JYQAEYPLTK3CADNJM8R2GMU7SVS7Y4DZ6

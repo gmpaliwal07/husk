@@ -9,7 +9,6 @@ use std::str::FromStr;
 use age::secrecy::ExposeSecret;
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand_core::OsRng;
 
 const IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-";
 /// Comment line in `recipient.key` naming the key that signs the backups it decrypts.
@@ -82,7 +81,9 @@ pub fn generate(paths: &KeyPaths, force: bool) -> Result<Generated> {
         .create(&paths.dir)
         .with_context(|| format!("cannot create {}", paths.dir.display()))?;
 
-    let signing = SigningKey::generate(&mut OsRng);
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).context("cannot get random bytes from the system")?;
+    let signing = SigningKey::from_bytes(&seed);
     let identity = age::x25519::Identity::generate();
     let recipient = identity.to_public().to_string();
     let signing_pubkey_hex = to_hex(signing.verifying_key().as_bytes());
