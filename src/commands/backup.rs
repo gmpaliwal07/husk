@@ -495,7 +495,20 @@ fn capture_software(
             continue;
         };
         match handler.capture() {
-            Ok(entry) => out.push(entry),
+            Ok(entry) => {
+                let skipped = crate::apps::str_list(&entry.data, "skipped");
+                for s in skipped.iter().take(5) {
+                    eprintln!(
+                        "  {}",
+                        Style::stderr().warning(&format!("{}: not saved: {s}", f.name))
+                    );
+                }
+                if skipped.len() > 5 {
+                    let n = ui::plural(skipped.len() as u64 - 5, "file", "files");
+                    eprintln!("  {}: {n} more not saved", f.name);
+                }
+                out.push(entry);
+            }
             Err(e) => eprintln!(
                 "  {}",
                 Style::stderr().warning(&format!("{} settings NOT saved: {e:#}", f.name))
