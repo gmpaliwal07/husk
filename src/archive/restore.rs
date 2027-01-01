@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek};
+use std::io::{self, BufRead, Seek};
 use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,8 +12,10 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::archive::format::{unsanitize_path, Manifest, RepoRecord};
 use crate::archive::gitwork::{self, GitWork};
+use crate::archive::journal::{app_key, file_key, package_key, repo_key, Journal};
+use crate::archive::only::Only;
 use crate::os_detect::OsInfo;
-use crate::ui::{safe_url, Style};
+use crate::ui::{safe_url, Progress, Style};
 
 pub struct Options {
     pub target_root: Option<PathBuf>,
@@ -80,15 +82,36 @@ pub struct Member {
     pub mode: u32,
 }
 
+struct Tracked<'a> {
+    inner: File,
+    progress: &'a mut Progress,
+}
+
+impl io::Read for Tracked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.progress.advance(n as u64);
+        Ok(n)
+    }
+}
+
 /// Decrypts the payload into `staging`; nothing is written outside it.
 pub fn extract(
     husk: &Path,
     payload_offset: u64,
     identity: &age::x25519::Identity,
     staging: &Path,
+    wanted: &dyn Fn(&Path) -> bool,
 ) -> Result<Vec<Member>> {
     let mut f = File::open(husk)?;
     f.seek(io::SeekFrom::Start(payload_offset))?;
+    let size = f.metadata()?.len().saturating_sub(payload_offset);
+    let mut progress = Progress::new(size);
+    progress.item("Decrypting the backup", size);
+    let f = Tracked {
+        inner: f,
+        progress: &mut progress,
+    };
     let decryptor = age::Decryptor::new(f).context("payload is not a valid age stream")?;
     if decryptor.is_scrypt() {
         bail!("payload is not recipient-encrypted");
@@ -102,9 +125,13 @@ pub fn extract(
     for (i, entry) in archive.entries()?.enumerate() {
         let mut entry = entry.context("payload is corrupt or truncated")?;
         let name = entry.path()?.into_owned();
+        if !wanted(&name) {
+            continue;
+        }
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
         match entry.header().entry_type() {
-            tar::EntryType::Regular => {
+            // Husk up to 0.1.2 stored files with gaps, such as disk images, as the second kind.
+            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
                 let dest = staging.join(i.to_string());
                 let mut out = OpenOptions::new()
                     .write(true)
@@ -164,6 +191,11 @@ pub struct RepoItem {
     /// `refs.json` and `commits.bundle`; absent in backups made by older versions.
     pub refs: Option<PathBuf>,
     pub bundle: Option<PathBuf>,
+    pub exclude: Option<PathBuf>,
+    /// An earlier, unfinished restore created this repo.
+    pub created_before: bool,
+    /// That restore was interrupted while it worked on this repo.
+    pub unfinished: bool,
     pub untracked: Vec<RelItem>,
     pub binary: Vec<RelItem>,
 }
@@ -216,11 +248,28 @@ fn same_content(source: &Source, target: &Path) -> bool {
             if !tm.is_file() {
                 return false;
             }
-            match (fs::read(p), fs::read(target)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            }
+            same_bytes(p, target).unwrap_or(false)
         }
+    }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (io::BufReader::new(a), io::BufReader::new(b));
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(x.len() == y.len());
+        }
+        a.consume(n);
+        b.consume(n);
     }
 }
 
@@ -230,6 +279,16 @@ struct ParsedMember {
     top: String,
     original: PathBuf,
     rel: PathBuf,
+}
+
+impl ParsedMember {
+    fn full_path(&self) -> PathBuf {
+        if self.rel.as_os_str().is_empty() {
+            self.original.clone()
+        } else {
+            self.original.join(&self.rel)
+        }
+    }
 }
 
 fn parse_member_name(name: &Path) -> Option<ParsedMember> {
@@ -302,11 +361,16 @@ pub fn build_plan(manifest: Manifest, members: Vec<Member>, opts: &Options) -> P
                 staged: None,
                 refs: None,
                 bundle: None,
+                exclude: None,
+                created_before: false,
+                unfinished: false,
                 untracked: vec![],
                 binary: vec![],
             }
         })
         .collect();
+    // A repo that contains another one goes first.
+    repos.sort_by_key(|r| r.target.components().count());
     let repo_index: HashMap<PathBuf, usize> = repos
         .iter()
         .enumerate()
@@ -378,12 +442,7 @@ fn place_known_member(
         ));
         return;
     }
-    let full = if p.rel.as_os_str().is_empty() {
-        p.original.clone()
-    } else {
-        p.original.join(&p.rel)
-    };
-    let target = map_target(root, &full);
+    let target = map_target(root, &p.full_path());
     let state = state_of(&m.source, &target);
     let size = file_size(&m.source);
     files.push(FileItem {
@@ -512,6 +571,11 @@ fn place_repo_member(
                 *slot = Some(p);
             }
         }
+        gitwork::EXCLUDE_FILE if comps.len() == 3 => {
+            if let Source::File(p) = m.source {
+                repos[i].exclude = Some(p);
+            }
+        }
         "untracked" if comps.len() > 3 => repos[i].untracked.push(RelItem {
             rel: sub,
             source: m.source,
@@ -532,6 +596,8 @@ pub struct Report {
     pub failed: Vec<String>,
     pub manual: Vec<String>,
     pub compose_commands: Vec<String>,
+    /// What does not match the backup afterwards.
+    pub different: Vec<String>,
 }
 
 impl Report {
@@ -551,10 +617,15 @@ impl Report {
 }
 
 fn backup_name(target: &Path, ts: &str) -> PathBuf {
+    free_name(target, &format!(".husk-backup-{ts}"))
+}
+
+/// `<target><suffix>`, with a number if that is taken.
+fn free_name(target: &Path, suffix: &str) -> PathBuf {
     let mut n = 0;
     loop {
         let mut s = target.as_os_str().to_owned();
-        s.push(format!(".husk-backup-{ts}"));
+        s.push(suffix);
         if n > 0 {
             s.push(format!("-{n}"));
         }
@@ -564,6 +635,11 @@ fn backup_name(target: &Path, ts: &str) -> PathBuf {
         }
         n += 1;
     }
+}
+
+/// Missing counts as empty.
+fn is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }
 
 pub(crate) enum Placed {
@@ -603,8 +679,15 @@ pub(crate) fn place(
     }
     match source {
         Source::File(p) => {
-            fs::copy(p, target).with_context(|| format!("cannot write {}", target.display()))?;
-            fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+            // Renamed into place, so an interruption cannot leave half a file.
+            let mut part = target.as_os_str().to_owned();
+            part.push(".husk-part");
+            let part = PathBuf::from(part);
+            fs::copy(p, &part)
+                .and_then(|_| fs::set_permissions(&part, fs::Permissions::from_mode(mode)))
+                .and_then(|()| fs::rename(&part, target))
+                .inspect_err(|_| drop(fs::remove_file(&part)))
+                .with_context(|| format!("cannot write {}", target.display()))?;
         }
         Source::Link(t) => {
             symlink(t, target).with_context(|| format!("cannot link {}", target.display()))?;
@@ -639,13 +722,13 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     )
 }
 
-pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
+pub fn apply(plan: &Plan, package_manager: &str, opts: &Options, journal: &mut Journal) -> Report {
     let mut report = Report::default();
     let ts = chrono::Local::now().format("%Y%m%dT%H%M%S").to_string();
 
     let style = Style::stdout();
     println!("{}", style.stage("(1/5) Installing packages"));
-    install_packages(plan, package_manager, opts, &mut report);
+    install_packages(plan, package_manager, opts, journal, &mut report);
 
     // Files inside a repo wait for it: a clone needs an empty directory, and the repo's patch must apply before whole-file copies overwrite what it changes. Innermost repo wins.
     let owner = |f: &FileItem| {
@@ -659,12 +742,14 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
 
     println!("{}", style.stage("(2/5) Restoring files"));
     let free: Vec<&FileItem> = plan.files.iter().filter(|f| owner(f).is_none()).collect();
-    place_batch(&free, &ts, &mut report);
+    place_batch(&free, &ts, journal, &mut report);
 
     println!("{}", style.stage("(3/5) Restoring Git repos"));
     for (i, repo) in plan.repos.iter().enumerate() {
         let deferred: Vec<&FileItem> = plan.files.iter().filter(|f| owner(f) == Some(i)).collect();
-        restore_repo(repo, &deferred, &ts, &mut report);
+        let failed = report.failed.len();
+        restore_repo(repo, &deferred, &ts, journal, &mut report);
+        journal.record(&repo_key(&repo.target), report.failed.len() == failed);
     }
 
     println!("{}", style.stage("(4/5) Compose files"));
@@ -682,6 +767,7 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
     }
     for item in &plan.software {
         let app = &item.record.app;
+        let failed = report.failed.len();
         let entry = crate::apps::AppConfigEntry {
             app: app.clone(),
             data: item.record.data.clone(),
@@ -721,19 +807,24 @@ pub fn apply(plan: &Plan, package_manager: &str, opts: &Options) -> Report {
             }
             Err(e) => report.fail(format!("software {app}: {e:#}")),
         }
+        journal.record(&app_key(app), report.failed.len() == failed);
     }
+    check_result(plan, &mut report);
     report
 }
 
 /// Personal files are tallied into one line (there can be thousands).
-fn place_batch(items: &[&FileItem], ts: &str, report: &mut Report) {
+fn place_batch(items: &[&FileItem], ts: &str, journal: &mut Journal, report: &mut Report) {
     let (mut written, mut same, mut replaced, mut failed) = (0usize, 0usize, 0usize, 0usize);
     for item in items {
         if item.category != "personal" {
-            place_item(item, ts, report);
+            let ok = place_item(item, ts, report);
+            journal.record(&file_key(&item.target), ok);
             continue;
         }
-        match place(&item.source, &item.target, item.mode, true, ts) {
+        let placed = place(&item.source, &item.target, item.mode, true, ts);
+        journal.record(&file_key(&item.target), placed.is_ok());
+        match placed {
             Ok(Placed::Written) => written += 1,
             Ok(Placed::Unchanged) => same += 1,
             Ok(Placed::BackedUp(_)) => replaced += 1,
@@ -751,7 +842,7 @@ fn place_batch(items: &[&FileItem], ts: &str, report: &mut Report) {
     }
 }
 
-fn place_item(item: &FileItem, ts: &str, report: &mut Report) {
+fn place_item(item: &FileItem, ts: &str, report: &mut Report) -> bool {
     match place(&item.source, &item.target, item.mode, true, ts) {
         Ok(placed) => {
             let msg = match placed {
@@ -778,15 +869,25 @@ fn place_item(item: &FileItem, ts: &str, report: &mut Report) {
                 ));
             }
         }
-        Err(e) => report.fail(format!(
-            "{} {}: {e:#}",
-            item.category,
-            item.target.display()
-        )),
+        Err(e) => {
+            report.fail(format!(
+                "{} {}: {e:#}",
+                item.category,
+                item.target.display()
+            ));
+            return false;
+        }
     }
+    true
 }
 
-fn install_packages(plan: &Plan, pm: &str, opts: &Options, report: &mut Report) {
+fn install_packages(
+    plan: &Plan,
+    pm: &str,
+    opts: &Options,
+    journal: &mut Journal,
+    report: &mut Report,
+) {
     if plan.packages.is_empty() {
         println!("  (no packages in backup)");
         return;
@@ -805,27 +906,32 @@ fn install_packages(plan: &Plan, pm: &str, opts: &Options, report: &mut Report) 
         return;
     }
 
-    let available = |name: &str| -> bool {
-        let mut c = match pm {
-            "pacman" => {
-                let mut c = Command::new("pacman");
-                c.args(["-Si", name]);
-                c
-            }
-            "apt" => {
-                let mut c = Command::new("apt-cache");
-                c.args(["show", "--no-all-versions", name]);
-                c
-            }
-            _ => return false,
-        };
-        c.stdout(Stdio::null()).stderr(Stdio::null());
+    let succeeds = |program: &str, args: &[&str]| {
+        let mut c = Command::new(program);
+        c.args(args).stdout(Stdio::null()).stderr(Stdio::null());
         c.status().is_ok_and(|s| s.success())
+    };
+    let available = |name: &str| match pm {
+        "pacman" => succeeds("pacman", &["-Si", name]),
+        "apt" => succeeds("apt-cache", &["show", "--no-all-versions", name]),
+        _ => false,
+    };
+    // Installed by hand since an earlier run, for example from the AUR.
+    let installed = |name: &str| match pm {
+        "pacman" => succeeds("pacman", &["-Qq", name]),
+        "apt" => succeeds("dpkg", &["-s", name]),
+        _ => false,
     };
 
     let (found, missing): (Vec<&String>, Vec<&String>) =
         plan.packages.iter().partition(|p| available(p));
     for p in &missing {
+        let here = installed(p);
+        journal.record(&package_key(p), here);
+        if here {
+            report.ok(format!("package {p}: already installed"));
+            continue;
+        }
         report.fail(format!("package {p}: not found in configured repositories"));
         report.manual(format!("install '{p}' manually (AUR/third-party/renamed?)"));
     }
@@ -865,11 +971,16 @@ fn install_packages(plan: &Plan, pm: &str, opts: &Options, report: &mut Report) 
     );
     if install(&found).is_ok() {
         report.ok(format!("installed/verified {} packages", found.len()));
+        for p in found {
+            journal.record(&package_key(p), true);
+        }
     } else {
         println!("  batch install failed; retrying individually");
         // One bad package fails the whole transaction, so isolate it.
         for p in found {
-            match install(&[p]) {
+            let result = install(&[p]);
+            journal.record(&package_key(p), result.is_ok());
+            match result {
                 Ok(()) => report.ok(format!("package {p}")),
                 Err(e) => report.fail(format!("package {p}: {e:#}")),
             }
@@ -878,7 +989,13 @@ fn install_packages(plan: &Plan, pm: &str, opts: &Options, report: &mut Report) 
 }
 
 /// `deferred`: restored files inside this repo that must wait for the clone.
-fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut Report) {
+fn restore_repo(
+    repo: &RepoItem,
+    deferred: &[&FileItem],
+    ts: &str,
+    journal: &mut Journal,
+    report: &mut Report,
+) {
     let skipped = |report: &mut Report, name: &str| {
         if !deferred.is_empty() {
             report.manual(format!(
@@ -904,15 +1021,23 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        if repo.unfinished && !is_empty(target) {
+            let aside = free_name(target, &format!(".husk-partial-{ts}"));
+            match fs::rename(target, &aside) {
+                Ok(()) => report.manual(format!(
+                    "{name}: an interrupted restore left half of it, now in {}. Delete that when \
+                     you have checked it.",
+                    aside.display()
+                )),
+                Err(e) => {
+                    report.fail(format!("repo {name}: cannot move the unfinished one: {e}"));
+                    return;
+                }
+            }
+        }
+        journal.creating(&repo_key(target), is_empty(target));
         if let Some(url) = repo.record.remote_url.as_deref() {
-            let clone = run_cmd(
-                Command::new("git")
-                    .args(["clone", "--quiet", "--", url])
-                    .arg(target)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    // URL comes from the manifest; refuse exotic transports like ext::.
-                    .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
-            );
+            let clone = clone_repo(url, target, ts);
             let url = safe_url(url);
             if let Err(e) = clone {
                 report.fail(format!("repo {name}: git clone {url} failed: {e:#}"));
@@ -943,6 +1068,18 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         freshly_cloned = true;
     }
 
+    // Before any file is written, so private files are never shown as untracked.
+    if let Some(saved) = &repo.exclude {
+        let added = fs::read(saved)
+            .map_err(anyhow::Error::from)
+            .and_then(|rules| gitwork::restore_excludes(target, &rules));
+        match added {
+            Ok(true) => report.ok(format!("repo {name}: local ignore rules restored")),
+            Ok(false) => {}
+            Err(e) => report.fail(format!("repo {name}: local ignore rules: {e:#}")),
+        }
+    }
+
     if let Some(bundle) = &repo.bundle {
         if let Err(e) = gitwork::import_bundle(target, bundle) {
             report.fail(format!("repo {name}: local commits not restored: {e:#}"));
@@ -950,15 +1087,25 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         }
     }
 
-    if freshly_cloned {
+    let clean = || {
+        git(target, &["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty())
+    };
+    let mut base_missing = false;
+    if freshly_cloned || (repo.created_before && clean()) {
         if let Some(sha) = &repo.record.base_commit_sha {
             let branch = &repo.record.branch;
             let real_branch = !branch.starts_with('(');
-            let checkout = if real_branch {
-                git(target, &["checkout", "--quiet", "-B", branch, sha])
-            } else {
-                git(target, &["checkout", "--quiet", "--detach", sha])
-            };
+            let checkout = gitwork::ensure_commit(target, sha)
+                .and_then(|()| {
+                    gitwork::make_room(target, sha, &|p| Ok(fs::rename(p, backup_name(p, ts))?))
+                })
+                .and_then(|()| {
+                    if real_branch {
+                        git(target, &["checkout", "--quiet", "-B", branch, sha])
+                    } else {
+                        git(target, &["checkout", "--quiet", "--detach", sha])
+                    }
+                });
             match checkout {
                 Ok(_) => {
                     if real_branch {
@@ -983,8 +1130,12 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
                         "repo {name}: cannot check out base commit {sha}: {e:#}"
                     ));
                     report.manual(format!(
-                        "{name}: base commit not available (remote rewritten?); left on default branch"
+                        "{name}: your edits belong to commit {sha}, which could not be checked \
+                         out, so they were not applied. If another copy of this repo has it, run\n    \
+                         git -C '{}' fetch <other copy> {sha}\n  and start the same restore again.",
+                        target.display()
                     ));
+                    base_missing = true;
                 }
             }
         }
@@ -1018,15 +1169,31 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         gitwork::drop_import_refs(target);
     }
 
-    let edits_in_place = apply_patch(repo, &name, report);
-    if let Some(work) = &work {
-        repeat_deletions(target, &work.deleted, &name, report);
-    }
+    let edits_in_place = if base_missing {
+        if let Some(patch) = &repo.patch {
+            save_beside(patch, target, ".husk-unapplied.patch", &name, report);
+        }
+        false
+    } else {
+        let applied = apply_patch(repo, &name, report);
+        if let Some(work) = &work {
+            repeat_deletions(target, &work.deleted, &name, report);
+        }
+        applied
+    };
 
+    let keep_old = !freshly_cloned || base_missing;
     for (label, items, backup) in [
-        ("untracked", &repo.untracked, !freshly_cloned),
-        ("binary change", &repo.binary, !freshly_cloned),
+        ("untracked", &repo.untracked, keep_old),
+        ("binary change", &repo.binary, keep_old),
     ] {
+        if base_missing && label == "binary change" && !items.is_empty() {
+            report.manual(format!(
+                "{name}: {} changed binary file(s) remain in the .husk file",
+                items.len()
+            ));
+            continue;
+        }
         let (mut done, mut bad) = (0, 0);
         for it in items {
             match place(&it.source, &target.join(&it.rel), it.mode, backup, ts) {
@@ -1042,9 +1209,124 @@ fn restore_repo(repo: &RepoItem, deferred: &[&FileItem], ts: &str, report: &mut 
         }
     }
 
-    place_batch(deferred, ts, report);
+    place_batch(deferred, ts, journal, report);
     if edits_in_place {
         restore_staged(repo, &name, report);
+    }
+}
+
+/// Clones `url` into `target`, also when files or other repos are already in that folder.
+fn clone_repo(url: &str, target: &Path, ts: &str) -> Result<()> {
+    let clone = |extra: &[&str], to: &Path| {
+        run_cmd(
+            Command::new("git")
+                .args(["clone", "--quiet"])
+                .args(extra)
+                .args(["--", url])
+                .arg(to)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                // URL comes from the manifest; refuse exotic transports like ext::.
+                .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
+        )
+    };
+    if is_empty(target) {
+        return clone(&[], target).map(drop);
+    }
+    let tmp = target.join(format!(".husk-clone-{ts}"));
+    let cloned = clone(&["--no-checkout"], &tmp)
+        .and_then(|_| Ok(fs::rename(tmp.join(".git"), target.join(".git"))?));
+    let _ = fs::remove_dir_all(&tmp);
+    cloned?;
+    if git(target, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok() {
+        gitwork::make_room(target, "HEAD", &|p| Ok(fs::rename(p, backup_name(p, ts))?))?;
+        git(target, &["reset", "--quiet", "--hard"])?;
+    }
+    Ok(())
+}
+
+/// Compares what is on disk with the backup, after everything was restored.
+fn check_result(plan: &Plan, report: &mut Report) {
+    for f in &plan.files {
+        if !same_content(&f.source, &f.target) {
+            report.different.push(f.target.display().to_string());
+        }
+    }
+    let (mut ignored, mut repos) = (0, 0);
+    for repo in &plan.repos {
+        let Ok(Some(work)) = read_git_work(repo) else {
+            continue;
+        };
+        // One that could not be cloned is reported already.
+        let (Some(before), true) = (&work.status, repo.target.join(".git").exists()) else {
+            continue;
+        };
+        let name = repo.target.display();
+        let head = git(&repo.target, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
+        if head.as_deref().map(str::trim) != repo.record.base_commit_sha.as_deref() {
+            report.different.push(format!("{name}: on another commit"));
+            continue;
+        }
+        let Ok(now) = gitwork::status(&repo.target) else {
+            report.different.push(format!("{name}: cannot be read"));
+            continue;
+        };
+        let (paths, missing) = gitwork::compare_status(before, &now);
+        let paths = paths.iter().map(|p| format!("{name}: {p}"));
+        report.different.extend(paths);
+        ignored += missing;
+        repos += usize::from(missing > 0);
+    }
+    if ignored > 0 {
+        report.manual(format!(
+            "{ignored} thing(s) Git ignores in {repos} repo(s), such as build output, are not \
+             back. They are only saved when you tick them under Other files."
+        ));
+    }
+}
+
+/// Marks what an earlier run of the same restore left behind.
+pub fn resume(plan: &mut Plan, journal: &Journal) {
+    for r in &mut plan.repos {
+        let key = repo_key(&r.target);
+        r.created_before = journal.created(&key);
+        r.unfinished = journal.unfinished(&key);
+        r.exists &= !r.unfinished;
+    }
+}
+
+/// Keeps only the chosen parts that are not done yet. Files are filtered by `wanted`.
+pub fn narrow(manifest: &mut Manifest, only: &Only, done: &Journal, root: Option<&Path>) {
+    let left = |key: String| !done.is_done(&key);
+    let packages = only.kind("packages");
+    manifest
+        .packages
+        .retain(|p| packages && left(package_key(p)));
+    manifest
+        .repos
+        .retain(|r| only.path("repos", &r.path) && left(repo_key(&map_target(root, &r.path))));
+    manifest
+        .software
+        .retain(|s| only.app(&s.app) && left(app_key(&s.app)));
+}
+
+/// Whether a file in the archive is needed, so the rest does not have to be unpacked.
+pub fn wanted(name: &Path, only: &Only, done: &Journal, root: Option<&Path>) -> bool {
+    let Some(p) = parse_member_name(name) else {
+        return true;
+    };
+    match p.top.as_str() {
+        "files" => {
+            let app = p.comps[1].to_string_lossy();
+            only.app(&app) && !done.is_done(&app_key(&app))
+        }
+        "repos" => {
+            only.path("repos", &p.original)
+                && !done.is_done(&repo_key(&map_target(root, &p.original)))
+        }
+        kind => {
+            let full = p.full_path();
+            only.path(kind, &full) && !done.is_done(&file_key(&map_target(root, &full)))
+        }
     }
 }
 

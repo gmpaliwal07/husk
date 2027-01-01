@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde_json::json;
+use walkdir::WalkDir;
 
 use super::{home_dir, on_path, AppConfigEntry, AppHandler, AppRestoreReport, RestoreCtx};
 use crate::config::expand_tilde;
@@ -33,8 +34,14 @@ pub struct CatalogEntry {
     pub capture_files: Vec<String>,
     #[serde(default)]
     pub capture_globs: Vec<String>,
+    /// Folders saved with everything in them, however large, except logins.
+    #[serde(default)]
+    pub capture_dirs: Vec<String>,
     #[serde(default)]
     pub exclude_globs: Vec<String>,
+    /// Saved only when the user turns it on.
+    #[serde(default)]
+    pub opt_in: bool,
     #[serde(default)]
     pub install_hint: String,
 }
@@ -67,6 +74,7 @@ pub fn parse_catalog(text: &str) -> Result<Vec<CatalogEntry>> {
             .capture_globs
             .iter()
             .chain(&e.exclude_globs)
+            .chain(&e.capture_dirs)
             .chain(&e.detect_paths)
         {
             glob::Pattern::new(g).with_context(|| format!("entry {:?}: bad glob {g:?}", e.id))?;
@@ -109,6 +117,12 @@ pub fn catalog() -> &'static [CatalogEntry] {
         };
         merge(builtin, user)
     })
+}
+
+/// Folders that some entry saves with everything in them.
+pub fn whole_dirs(home: &Path) -> Vec<PathBuf> {
+    let dirs = catalog().iter().flat_map(|e| &e.capture_dirs);
+    dirs.map(|d| expand_tilde(d, home)).collect()
 }
 
 pub fn handlers() -> Vec<Box<dyn AppHandler>> {
@@ -160,6 +174,35 @@ fn deny_set() -> &'static GlobSet {
         ])
         .expect("deny patterns are valid globs")
     })
+}
+
+/// Names of files that hold logins. `deny_set` looks at whole paths, which would drop the sessions
+/// of any project that has "token" in its name.
+fn login_set() -> &'static GlobSet {
+    static LOGINS: OnceLock<GlobSet> = OnceLock::new();
+    LOGINS.get_or_init(|| {
+        build_set(&[
+            "*credential*".into(),
+            "*oauth*".into(),
+            "{auth,secrets,token,tokens}{,.*}".into(),
+            "*_accounts.json".into(),
+            "{mcp,mcp-config,mcp_config,mcp-auth}.json".into(),
+            "id_{rsa,dsa,ecdsa,ed25519}*".into(),
+            "*.{pem,pfx,p12,key,kdbx}".into(),
+            ".env{,.*}".into(),
+            "cookies{,.*}".into(),
+        ])
+        .expect("login patterns are valid globs")
+    })
+}
+
+fn is_login(path: &Path) -> bool {
+    // Notes and transcripts are never where a tool keeps its login, whatever they are called.
+    if path.extension().is_some_and(|e| e == "md" || e == "jsonl") {
+        return false;
+    }
+    path.file_name()
+        .is_some_and(|n| login_set().is_match(n.to_ascii_lowercase()))
 }
 
 impl GenericApp {
@@ -220,7 +263,32 @@ impl GenericApp {
                 consider(p);
             }
         }
-        Ok((found.into_iter().take(MAX_FILES).collect(), skipped))
+        let mut found: BTreeSet<PathBuf> = found.into_iter().take(MAX_FILES).collect();
+        for dir in &self.entry.capture_dirs {
+            let dir = expand_tilde(dir, home);
+            if !dir.is_dir() {
+                continue;
+            }
+            for e in WalkDir::new(&dir) {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(e) => {
+                        skipped.push(e.to_string());
+                        continue;
+                    }
+                };
+                let kind = e.file_type();
+                if !(kind.is_file() || kind.is_symlink()) || exclude.is_match(e.path()) {
+                    continue;
+                }
+                if is_login(e.path()) {
+                    skipped.push(format!("{} (may hold a login)", e.path().display()));
+                } else {
+                    found.insert(e.into_path());
+                }
+            }
+        }
+        Ok((found.into_iter().collect(), skipped))
     }
 }
 
@@ -230,6 +298,10 @@ impl AppHandler for GenericApp {
     }
     fn name(&self) -> &str {
         &self.entry.display_name
+    }
+
+    fn default_enabled(&self) -> bool {
+        !self.entry.opt_in
     }
 
     fn is_present(&self) -> bool {
@@ -388,6 +460,8 @@ mod tests {
                     "~/.config/app/missing.conf".into(),
                 ],
                 capture_globs: vec!["~/.config/app/themes/*.theme".into()],
+                capture_dirs: vec![],
+                opt_in: false,
                 exclude_globs: vec!["**/*token*".into()],
                 install_hint: String::new(),
             },
@@ -405,6 +479,67 @@ mod tests {
         assert!(app.present_with(&dir, &|p| p.to_path_buf()));
         assert!(!app.present_with(&dir.join("nowhere"), &|p| p.to_path_buf()));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ai_sessions_are_saved_without_logins() {
+        let tmp = crate::archive::staging::Staging::create().unwrap();
+        let home = &tmp.dir;
+        let put = |at: &str, size: usize| {
+            let path = home.join(at);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![b'x'; size]).unwrap();
+        };
+        let saved = [
+            // Larger than the limit for settings, in a project whose name looks like a secret.
+            (".claude/projects/-home-me-token-app/1.jsonl", 6 << 20),
+            (".claude/projects/-home-me-token-app/memory/MEMORY.md", 1),
+            // Contains "oauth".
+            (
+                ".claude/projects/-home-me-token-app/memory/no_coauthor.md",
+                1,
+            ),
+            (".claude/CLAUDE.md", 1),
+            (".codex/sessions/2027/01/01/rollout-1.jsonl", 1),
+            (".codex/memories/a.md", 1),
+            (".codex/state_5.sqlite", 1),
+            (".local/share/devin/cli/sessions.db", 1),
+            (".gemini/tmp/abc/chats/session-1.json", 1),
+            (".copilot/session-state/1/events.jsonl", 1),
+            (".local/share/opencode/opencode.db", 1),
+            (".cursor/chats/1/2/store.db", 1),
+        ];
+        let logins = [
+            ".claude/.credentials.json",
+            ".claude.json",
+            ".codex/auth.json",
+            ".local/share/devin/credentials.toml",
+            ".local/share/devin/mcp/oauth/tokens.json",
+            ".gemini/oauth_creds.json",
+            ".gemini/google_accounts.json",
+            ".copilot/config.json",
+            ".copilot/mcp-config.json",
+            ".local/share/opencode/auth.json",
+            ".local/share/opencode/mcp-auth.json",
+            ".config/cursor/auth.json",
+            ".cursor/mcp.json",
+        ];
+        saved.iter().for_each(|(at, size)| put(at, *size));
+        logins.iter().for_each(|at| put(at, 1));
+
+        let mut got = BTreeSet::new();
+        for entry in parse_catalog(BUILTIN).unwrap() {
+            let opt_in = entry.opt_in;
+            let app = GenericApp { entry };
+            let (files, _) = app.resolve(home).unwrap();
+            if !files.is_empty() {
+                assert!(opt_in && !app.default_enabled(), "{}", app.id());
+                assert!(app.present_with(home, &|p| p.to_path_buf()));
+            }
+            got.extend(files);
+        }
+        let want: BTreeSet<PathBuf> = saved.iter().map(|(at, _)| home.join(at)).collect();
+        assert_eq!(got, want);
     }
 
     #[test]

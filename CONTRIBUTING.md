@@ -8,9 +8,11 @@ The most useful contribution right now is a report from a real move: what you ba
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
+
+Work on a branch and open a pull request; nothing can be pushed straight to `master`. It is merged once the tests, CodeQL and the malware scan pass. If you change a workflow, pin every action to an exact commit, and use only GitHub's own.
 
 ## Where to start
 

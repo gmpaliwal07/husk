@@ -1,6 +1,6 @@
 # Husk
 
-[![CI](https://raster.shields.io/github/actions/workflow/status/gmpaliwal07/husk/ci.yml.png?branch=master&label=CI)](https://github.com/gmpaliwal07/husk/actions/workflows/ci.yml)
+[![CI](https://raster.shields.io/github/actions/workflow/status/gmpaliwal07/husk/ci.yml.png?branch=master&label=Tests)](https://github.com/gmpaliwal07/husk/actions/workflows/ci.yml)
 ![Status: early development](https://raster.shields.io/badge/status-early%20development-orange.png)
 ![Platform: Arch and Debian families](https://raster.shields.io/badge/platform-Arch%20%7C%20Debian-1793d1.png)
 [![License: MIT](https://raster.shields.io/badge/license-MIT-2ea44f.png)](LICENSE)
@@ -27,7 +27,7 @@ Husk finds those things, saves them to one encrypted file, and puts them back on
 You need Git and [Rust](https://www.rust-lang.org/tools/install).
 
 ```bash
-cargo install --git https://github.com/gmpaliwal07/husk.git
+cargo install --git https://github.com/gmpaliwal07/husk.git --locked
 ```
 
 ## Back up your machine
@@ -68,6 +68,15 @@ husk restore backup.husk
 
 Files it replaces are kept as `<name>.husk-backup-<time>`.
 
+Private repos need your login, which is not in the backup. Husk checks every remote first and tells you what to fix. If something still fails, run the same command again: it does only what is left.
+
+To restore just a part, name it. `--list` shows what there is:
+
+```bash
+husk restore backup.husk --list
+husk restore backup.husk --only ~/app --only dotfiles
+```
+
 To try it safely first, restore into a separate folder. This installs no packages:
 
 ```bash
@@ -80,9 +89,10 @@ husk restore backup.husk --target-root /tmp/try
 |---|---|
 | **Git repos** | Uncommitted changes, untracked files, stashes, local branches, and commits your remote doesn't have. Repos with no remote are saved in full. Found in any folder, at any depth. |
 | **Packages** | The ones you installed yourself, from `pacman` or `apt` |
-| **Dotfiles** | Shell, Git, Neovim, Vim, tmux and SSH client config, plus any you add |
+| **Dotfiles** | Shell, Git (with your ignore rules), Neovim, Vim, tmux and SSH client config, plus any you add |
 | **Project files** | `.env` and Docker Compose files, even when Git ignores them |
 | **App settings** | VS Code, GNOME, Flatpak, oh-my-zsh, terminals, JetBrains IDEs, `npm -g`, `pipx`, `cargo install` and more |
+| **AI sessions** | Off by default. Sessions and memory of Claude Code, Codex, Devin, Gemini, Copilot, opencode and Cursor, without logins. Tick them under App settings, and close those tools before you back up. |
 | **Other files** | Off by default. Husk lists every other folder and the files Git ignores, with sizes. Tick what you want. |
 
 ### Where it looks
@@ -112,6 +122,8 @@ For scheduled backups, turn on `auto_confirm` in `husk configure` and run `husk 
 ## Security
 
 Contents are encrypted with [age](https://age-encryption.org) and signed with Ed25519. Husk won't restore a file that fails verification, and `--force` can't override that. Unpushed Git work is stored as a standard [Git bundle](https://git-scm.com/docs/git-bundle).
+
+Every change to Husk needs a pull request and must pass the tests, [CodeQL](https://codeql.github.com) and a malware scan with [sclone](https://github.com/gmpaliwal07/sclone). Nobody can skip these checks, and a published release cannot be changed.
 
 Found a vulnerability? Please [report it privately](SECURITY.md).
 

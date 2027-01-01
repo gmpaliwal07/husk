@@ -2,6 +2,20 @@
 
 Notable changes for people who use Husk. Newest first.
 
+## 0.1.3 (2027-01-02)
+
+**Fixed: files with unwritten gaps, such as disk images, were not restored,** and Husk did not say so. Backups you already have contain them, and this version restores them.
+
+- Git's local ignore rules (`.git/info/exclude`) and the global ignore file are saved and restored, so private files no longer show up as untracked.
+- A restore first checks that it can reach every Git remote, and says what to fix.
+- Run the same restore again to do only what failed, or to continue after an interruption.
+- `husk restore <file> --only <what>` restores one repo, file, app or category. `--list` shows what there is.
+- At the end, a restore compares the result with the backup and lists what differs.
+- Saves the sessions and memory of Claude Code, Codex, Devin, Gemini, Copilot, opencode and Cursor. Off until you turn it on. Logins are never saved.
+- Progress counts bytes, so a large file no longer looks stuck.
+- Repos inside other repos are restored in the right order.
+- If a repo's base commit is gone from the remote, your edits are kept beside it and Husk says how to finish.
+
 ## 0.1.2 (2027-01-01)
 
 - Updated the encryption and signing libraries (`age` 0.13, `ed25519-dalek` 3). Your keys and backups keep working, and husk 0.1.1 can open backups made by this version.

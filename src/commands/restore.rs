@@ -4,7 +4,10 @@ use std::process::ExitCode;
 use anyhow::{bail, Result};
 use ed25519_dalek::VerifyingKey;
 
+use crate::archive::access;
 use crate::archive::format::{self, Manifest, SignedSections};
+use crate::archive::journal::{self, Journal};
+use crate::archive::only::Only;
 use crate::archive::restore::{self, Options, Plan, Report, State};
 use crate::archive::staging::Staging;
 use crate::discovery::human_size;
@@ -14,6 +17,14 @@ use crate::ui::{self, Style};
 
 const EXIT_FAILED: u8 = 1;
 const EXIT_INTEGRITY: u8 = 2;
+
+pub struct Args {
+    pub force: bool,
+    pub pubkey: Option<String>,
+    pub only: Vec<String>,
+    pub list: bool,
+    pub options: Options,
+}
 
 enum Stop {
     Refused(u8),
@@ -32,30 +43,17 @@ fn refuse<T>(code: u8, msg: impl std::fmt::Display) -> Result<T, Stop> {
 }
 
 // Exit codes: 0 = everything restored, 1 = refused / could not run / some steps failed, 2 = integrity verification failed (never overridable).
-pub fn run(
-    path: &Path,
-    force: bool,
-    target_root: Option<PathBuf>,
-    skip_packages: bool,
-    pubkey: Option<&str>,
-) -> Result<ExitCode> {
-    let opts = Options {
-        target_root,
-        skip_packages,
-    };
-    match restore_file(path, force, &opts, pubkey) {
+pub fn run(path: &Path, args: &Args) -> Result<ExitCode> {
+    match restore_file(path, args) {
         Ok(code) => Ok(code),
         Err(Stop::Refused(code)) => Ok(ExitCode::from(code)),
         Err(Stop::Error(e)) => Err(e),
     }
 }
 
-fn restore_file(
-    path: &Path,
-    force: bool,
-    opts: &Options,
-    pubkey: Option<&str>,
-) -> Result<ExitCode, Stop> {
+fn restore_file(path: &Path, args: &Args) -> Result<ExitCode, Stop> {
+    let (opts, pubkey) = (&args.options, args.pubkey.as_deref());
+    let root = opts.target_root.as_deref();
     let here = os_detect::detect()?;
 
     println!("{}", Style::stdout().stage("Checking archive ..."));
@@ -68,34 +66,153 @@ fn restore_file(
         confirm_foreign_key(&key)?;
     }
     let sections = verify_integrity(path, &key)?;
-    check_compat(&sections, &here, force)?;
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_slice(&sections.manifest).map_err(anyhow::Error::from)?;
+    if args.list {
+        print_contents(&manifest);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let only = Only::parse(&args.only, &super::backup::home_dir()?, &manifest)?;
+    check_compat(&sections, &here, args.force)?;
 
     let identity = match keys::load_identity(&KeyPaths::new()?) {
         Ok(i) => i,
         Err(e) => return refuse(EXIT_FAILED, format!("{e:#}")),
     };
+    let mut journal = open_journal(&manifest, root);
+    // What the user names is restored even if it was before.
+    let fresh = Journal::default();
+    let skip_done = only.is_all() && ask_to_continue(&mut journal)?;
+    let done = if skip_done { &journal } else { &fresh };
+
+    let all_repos: Vec<PathBuf> = manifest.repos.iter().map(|r| r.path.clone()).collect();
+    restore::narrow(&mut manifest, &only, done, root);
     let staging = Staging::create()?;
-    let members = match restore::extract(path, sections.payload_offset, &identity, &staging.dir) {
+    let wanted = |name: &Path| restore::wanted(name, &only, done, root);
+    let members = match restore::extract(
+        path,
+        sections.payload_offset,
+        &identity,
+        &staging.dir,
+        &wanted,
+    ) {
         Ok(m) => m,
         Err(e) => return refuse(EXIT_FAILED, format!("{e:#}")),
     };
-    let plan = restore::build_plan(manifest, members, opts);
+    only.check_used(&all_repos)?;
+    let mut plan = restore::build_plan(manifest, members, opts);
+    restore::resume(&mut plan, &journal);
 
     print_plan(&plan, opts);
+    check_access(&plan)?;
     if !ui::confirm("Proceed with restore?", false)? {
         println!("Aborted; nothing was written.");
         return Ok(ExitCode::from(EXIT_FAILED));
     }
 
-    let report = restore::apply(&plan, &here.package_manager, opts);
+    journal.begin(only.is_all());
+    let report = restore::apply(&plan, &here.package_manager, opts, &mut journal);
+    journal.finish(only.is_all());
     print_report(&report);
+    if !report.failed.is_empty() {
+        println!("\nFix what failed, then run the same command again. It does only what is left.");
+    }
     Ok(if report.failed.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(EXIT_FAILED)
     })
+}
+
+fn open_journal(manifest: &Manifest, root: Option<&Path>) -> Journal {
+    let journal =
+        journal::state_dir().and_then(|dir| Journal::open(&dir, &manifest.payload_sha256, root));
+    journal.unwrap_or_else(|e| {
+        let text = format!("an interrupted restore could not be continued: {e:#}");
+        println!("{}", Style::stdout().warning(&text));
+        Journal::default()
+    })
+}
+
+/// Whether to skip what an earlier run of this restore already did.
+fn ask_to_continue(journal: &mut Journal) -> Result<bool> {
+    if journal.is_new() {
+        return Ok(false);
+    }
+    let (done, failed) = journal.counts();
+    println!(
+        "{}",
+        Style::stdout().stage("This backup was restored here before, but not completely")
+    );
+    println!("{done} steps are done, {failed} failed.");
+    let go_on = ui::confirm("Do only what is left?", true)?;
+    if !go_on {
+        journal.reset();
+    }
+    Ok(go_on)
+}
+
+/// Private repos need a login that is not in the backup, so find out before anything is written.
+fn check_access(plan: &Plan) -> Result<()> {
+    let style = Style::stdout();
+    let missing = plan.repos.iter().filter(|r| !r.exists);
+    let mut urls: Vec<&str> = missing
+        .filter_map(|r| r.record.remote_url.as_deref())
+        .collect();
+    urls.sort_unstable();
+    urls.dedup();
+    if urls.is_empty() {
+        return Ok(());
+    }
+    loop {
+        println!("{}", style.stage("Checking access to the Git remotes ..."));
+        let blocked = access::check(&urls);
+        if blocked.is_empty() {
+            println!("All {} can be reached.", urls.len());
+            return Ok(());
+        }
+        let text = format!("{} of {} cannot be reached", blocked.len(), urls.len());
+        println!("{}", style.warning(&text));
+        for b in &blocked {
+            println!("    {}  {}", style.path(&b.url), b.reason);
+        }
+        for tip in access::advice(&blocked) {
+            println!("  {tip}");
+        }
+        if !ui::confirm("Fix it in another terminal, then check again?", true)? {
+            println!("Those repos will fail for now. You can run this restore again for them.");
+            return Ok(());
+        }
+    }
+}
+
+fn print_contents(m: &Manifest) {
+    let style = Style::stdout();
+    let section = |kind: &str, paths: &mut dyn Iterator<Item = &PathBuf>| {
+        let paths: Vec<_> = paths.collect();
+        if !paths.is_empty() {
+            println!("{}", style.stage(kind));
+            for p in paths {
+                println!("    {}", style.path(&ui::short_path(p)));
+            }
+        }
+    };
+    if !m.packages.is_empty() {
+        println!("{}", style.stage("packages"));
+        println!("    {}", m.packages.join(" "));
+    }
+    section("dotfiles", &mut m.dotfiles.iter().map(|f| &f.path));
+    section("repos", &mut m.repos.iter().map(|r| &r.path));
+    section("compose", &mut m.compose_files.iter());
+    section("env", &mut m.env_files.iter().map(|f| &f.path));
+    if !m.software.is_empty() {
+        println!("{}", style.stage("apps"));
+        for s in &m.software {
+            println!("    {}", s.app);
+        }
+    }
+    section("personal", &mut m.personal_files.iter().map(|f| &f.path));
+    println!("\nRestore a part of it with --only, for example --only repos or --only <path>.");
 }
 
 fn check_compat(sections: &SignedSections, here: &OsInfo, force: bool) -> Result<(), Stop> {
@@ -297,6 +414,22 @@ fn print_report(report: &Report) {
     );
     for f in &report.failed {
         println!("{} {f}", style.bad("error:"));
+    }
+    if report.different.is_empty() {
+        println!(
+            "{}",
+            style.field("Check", "what was restored matches the backup")
+        );
+    } else {
+        let n = report.different.len();
+        let text = format!("{n} thing(s) do not match the backup");
+        println!("\n{}", style.warning(&text));
+        for d in report.different.iter().take(20) {
+            println!("    {d}");
+        }
+        if n > 20 {
+            println!("    and {} more", n - 20);
+        }
     }
     if !report.manual.is_empty() {
         println!("\n{}", style.stage("Left for you to do"));

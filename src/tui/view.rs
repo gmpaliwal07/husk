@@ -295,7 +295,7 @@ fn details(app: &App, row: Row, area: Rect, p: &Palette) -> Vec<Line<'static>> {
     };
 
     let item = &group.items[i];
-    let name = fit(&item.label, width - 1);
+    let name = shorten(&item.label, width - 1);
     lines.push(Line::styled(format!(" {name}"), p.bold));
     if !item.branches.is_empty() {
         let all = item.branches.len();
@@ -371,7 +371,7 @@ fn row_line(app: &App, row: Row, width: usize, p: &Palette) -> Line<'static> {
             } else {
                 28.min(rest / 2)
             };
-            let label = fit(&item.label, rest - note_width);
+            let label = shorten(&item.label, rest - note_width);
             Line::from(vec![
                 Span::styled(format!("     {tick} "), style),
                 Span::raw(label),
@@ -379,6 +379,15 @@ fn row_line(app: &App, row: Row, width: usize, p: &Palette) -> Line<'static> {
                 Span::styled(format!("{size:>10}"), p.good),
             ])
         }
+    }
+}
+
+/// The end of a path tells it apart, but the start of a name does.
+fn shorten(label: &str, width: usize) -> String {
+    if label.starts_with(['~', '/']) {
+        fit(label, width)
+    } else {
+        clip(label, width)
     }
 }
 
@@ -481,6 +490,12 @@ mod tests {
         assert!(text.contains("/srv/nas is a network drive"), "{text}");
         let text = screen(&mut App::new(true), 100, 30);
         assert!(text.contains("Looking for") && !text.contains("No unpushed"));
+    }
+
+    #[test]
+    fn names_keep_their_start_and_paths_their_end() {
+        assert_eq!(shorten("Claude Code (sessions)", 12), "Claude Code…");
+        assert_eq!(shorten("~/work/long/client", 8), "…/client");
     }
 
     #[test]

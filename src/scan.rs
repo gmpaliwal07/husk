@@ -18,7 +18,13 @@ const OWN_HIDDEN: [&str; 3] = [".config", ".dotfiles", ".local/share/chezmoi"];
 
 /// Never entered: they hold copies, and can be huge.
 const NEVER_ENTER: [&str; 4] = [".git", "node_modules", "__pycache__", ".Trash"];
-const NEVER_ENTER_IN_HOME: [&str; 2] = [".cache", ".local/share/Trash"];
+const NEVER_ENTER_IN_HOME: [&str; 5] = [
+    ".cache",
+    ".local/share/Trash",
+    ".cargo/git",
+    ".cargo/registry",
+    ".codex/.tmp",
+];
 
 /// Filled by package managers.
 const TOOL_FOLDERS_IN_HOME: [&str; 2] = ["go/pkg", "snap"];
@@ -75,6 +81,8 @@ pub struct Options<'a> {
     pub extra_roots: &'a [PathBuf],
     pub exclude_repos: &'a [PathBuf],
     pub excludes: &'a Excludes,
+    /// Folders an app's entry already saves whole, such as the memories of Codex, a Git repo.
+    pub saved_by_apps: &'a [PathBuf],
 }
 
 pub fn scan(home: &Path, opts: &Options) -> Scan {
@@ -221,7 +229,10 @@ impl Walker<'_> {
         }
         if has(".git") {
             if is_repo(dir) {
-                self.out.repos.push((dir.to_path_buf(), place.optional));
+                let by_app = |a: &PathBuf| dir.starts_with(a);
+                if place.optional.is_none() || !self.opts.saved_by_apps.iter().any(by_app) {
+                    self.out.repos.push((dir.to_path_buf(), place.optional));
+                }
                 place.in_repo = true;
             } else if place.optional.is_none() {
                 self.out.notices.push(format!(
@@ -488,6 +499,7 @@ mod tests {
                 extra_roots: &full(extra),
                 exclude_repos: &full(exclude),
                 excludes: &Excludes::default(),
+                saved_by_apps: &full(&["home/.ai/memories"]),
             };
             scan_with_mounts(&self.home(), &opts, mounts)
         }
@@ -521,6 +533,8 @@ mod tests {
             "home/.tool/plugin",
             "home/app/.venv/src/dep",
             "home/skip/me",
+            "home/.ai/memories",
+            "home/.cargo/git/checkouts/x",
         ] {
             h.repo(r);
         }

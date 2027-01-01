@@ -1,6 +1,7 @@
 //! Git work that exists only on this machine: commits the remote does not have, local
 //! branches and stashes. Stored per repo as `refs.json` plus, when needed, `commits.bundle`.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 pub const REFS_FILE: &str = "refs.json";
 pub const BUNDLE_FILE: &str = "commits.bundle";
+/// The repo's `.git/info/exclude`.
+pub const EXCLUDE_FILE: &str = "exclude";
 
 /// Refs inside the bundle; the restore side fetches them to `RESTORE_NS`, then removes them.
 const BUNDLE_NS: &str = "refs/husk";
@@ -27,6 +30,9 @@ pub struct GitWork {
     /// Tracked binary files removed from the working tree; the patch holds only text.
     #[serde(default)]
     pub deleted: Vec<String>,
+    /// `git status` at backup time, to compare with after a restore. Absent in older backups.
+    #[serde(default)]
+    pub status: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -212,6 +218,140 @@ pub fn capture(
         &known,
     )?;
     Ok((work, Some(bundle)))
+}
+
+fn exclude_path(repo: &Path) -> Result<PathBuf> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+    ];
+    Ok(PathBuf::from(git(repo, &args, "")?))
+}
+
+fn rules(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty() && !l.starts_with(b"#"))
+}
+
+/// Ignore rules kept only in this clone. `None` when there are no rules.
+pub fn local_excludes(repo: &Path) -> Option<Vec<u8>> {
+    let text = fs::read(exclude_path(repo).ok()?).ok()?;
+    let any = rules(&text).next().is_some();
+    any.then_some(text)
+}
+
+/// Adds the saved rules to the repo's own. Returns whether anything changed.
+pub fn restore_excludes(repo: &Path, saved: &[u8]) -> Result<bool> {
+    let path = exclude_path(repo)?;
+    let mut text = fs::read(&path).unwrap_or_default();
+    let have: HashSet<Vec<u8>> = rules(&text).map(<[u8]>::to_vec).collect();
+    if have.is_empty() {
+        text = saved.to_vec();
+    } else {
+        let missing: Vec<&[u8]> = rules(saved).filter(|r| !have.contains(*r)).collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        if !text.ends_with(b"\n") {
+            text.push(b'\n');
+        }
+        for rule in missing {
+            text.extend_from_slice(rule);
+            text.push(b'\n');
+        }
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&path, text)?;
+    Ok(true)
+}
+
+pub fn status(repo: &Path) -> Result<Vec<String>> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--ignored=matching",
+        "--untracked-files=all",
+    ];
+    Ok(git(repo, &args, "")?.lines().map(String::from).collect())
+}
+
+/// The path in a line of `git status --porcelain=v2`.
+fn status_path(line: &str) -> &str {
+    let fields = match line.as_bytes().first() {
+        Some(b'1') => 9,
+        Some(b'2') => 10,
+        Some(b'u') => 11,
+        _ => 2,
+    };
+    line.splitn(fields, ' ').last().unwrap_or(line)
+}
+
+/// What is different from when the backup was made. The number counts ignored files that are
+/// missing, which is normal: they are only saved when the user picks them.
+pub fn compare_status(before: &[String], now: &[String]) -> (Vec<String>, usize) {
+    let by_path = |lines: &[String]| -> BTreeMap<String, String> {
+        let entry = |l: &String| (status_path(l).to_string(), l.clone());
+        lines.iter().map(entry).collect()
+    };
+    let (before, now) = (by_path(before), by_path(now));
+    let mut different = Vec::new();
+    let mut ignored = 0;
+    for (path, line) in &before {
+        match now.get(path) {
+            Some(l) if l == line => {}
+            None if line.starts_with('!') => ignored += 1,
+            _ => different.push(path.clone()),
+        }
+    }
+    let new = now.keys().filter(|p| !before.contains_key(*p));
+    different.extend(new.filter(|p| !p.contains(".husk-")).cloned());
+    (different, ignored)
+}
+
+/// Makes sure a commit is here, asking the remote for it by ID if needed.
+pub fn ensure_commit(repo: &Path, sha: &str) -> Result<()> {
+    ensure!(is_sha(sha), "bad commit ID");
+    let commit = format!("{sha}^{{commit}}");
+    let here = || git(repo, &["cat-file", "-e", &commit], "");
+    if here().is_err() {
+        let _ = git(repo, &["fetch", "--quiet", "--no-tags", "origin", sha], "");
+        here().context("the remote no longer has this commit")?;
+    }
+    Ok(())
+}
+
+/// Moves files that Git does not track out of the way of a checkout of `rev`. Files with the same
+/// content stay, since the checkout would write the same.
+pub fn make_room(repo: &Path, rev: &str, move_away: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
+    let list = |args: &[&str]| -> Result<HashSet<String>> {
+        let out = git(repo, args, "")?;
+        let names = out.split('\0').filter(|n| !n.is_empty());
+        Ok(names.map(String::from).collect())
+    };
+    let tracked = list(&["ls-files", "-z"])?;
+    for name in list(&["ls-tree", "-r", "-z", "--name-only", rev])? {
+        let path = repo.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if tracked.contains(&name) || meta.is_dir() {
+            continue;
+        }
+        let blob = git(repo, &["rev-parse", &format!("{rev}:{name}")], "")?;
+        let same = meta.is_file()
+            && git(repo, &["hash-object", "--no-filters", "--", &name], "")
+                .is_ok_and(|h| h == blob);
+        if same {
+            fs::remove_file(&path)?;
+        } else {
+            move_away(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Commits a bundle builds on, i.e. those the remote had when the backup was made.

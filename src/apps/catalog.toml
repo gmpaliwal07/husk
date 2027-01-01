@@ -11,7 +11,9 @@
 #   detect_paths  any existing path marks the app present (OR)   (optional)
 #   capture_files exact files copied verbatim                    (optional)
 #   capture_globs glob patterns expanded at capture time         (optional)
+#   capture_dirs  folders copied whole, except files with logins  (optional)
 #   exclude_globs globs removed from the captured set            (optional)
+#   opt_in        true: saved only when the user turns it on     (optional)
 #   install_hint  text shown on restore if the app is missing; NEVER executed
 # `~` expands to $HOME. At least one of detect_binary / detect_paths is required.
 
@@ -233,3 +235,74 @@ detect_paths = ["~/.mozilla/firefox"]
 # Bookmarks > Manage Bookmarks > Import Backup. Extensions: sign into Firefox Sync.
 capture_globs = ["~/.mozilla/firefox/*.default*/bookmarkbackups/*.jsonlz4"]
 install_hint = "Firefox (https://www.mozilla.org/firefox/); sign into Firefox Sync afterwards to restore extensions"
+
+# AI coding tools: sessions, memory and instructions. Opt-in, because a session can contain anything
+# that was typed or shown in it. Logins are never saved, so sign in again after a restore.
+# Every path is listed on purpose: a new file of one of these tools could be a login.
+
+[[app]]
+id = "claude_code"
+display_name = "Claude Code (sessions, memory, settings)"
+opt_in = true
+detect_paths = ["~/.claude"]
+# ~/.claude.json stays out: it holds the login and the keys of MCP servers.
+capture_files = ["~/.claude/CLAUDE.md", "~/.claude/settings.json", "~/.claude/keybindings.json", "~/.claude/history.jsonl"]
+capture_dirs = ["~/.claude/projects", "~/.claude/agents", "~/.claude/commands", "~/.claude/skills", "~/.claude/rules", "~/.claude/output-styles", "~/.claude/plans", "~/.claude/tasks", "~/.claude/file-history"]
+install_hint = "Claude Code; then sign in again. MCP servers must be added again"
+
+[[app]]
+id = "codex"
+display_name = "Codex (sessions, memory, settings)"
+opt_in = true
+detect_paths = ["~/.codex"]
+capture_files = ["~/.codex/config.toml", "~/.codex/AGENTS.md", "~/.codex/history.jsonl", "~/.codex/session_index.jsonl"]
+capture_globs = ["~/.codex/state_*.sqlite*", "~/.codex/memories_*.sqlite*", "~/.codex/goals_*.sqlite*"]
+capture_dirs = ["~/.codex/sessions", "~/.codex/archived_sessions", "~/.codex/memories", "~/.codex/skills", "~/.codex/prompts", "~/.codex/rules"]
+install_hint = "Codex; then sign in again"
+
+[[app]]
+id = "devin"
+display_name = "Devin CLI (sessions, settings)"
+opt_in = true
+detect_paths = ["~/.local/share/devin", "~/.config/devin"]
+capture_files = ["~/.config/devin/config.json", "~/.config/devin/AGENTS.md"]
+capture_dirs = ["~/.local/share/devin", "~/.config/devin/skills"]
+exclude_globs = ["**/{bin,versions,log,logs,cache}/**"]
+install_hint = "Devin CLI; then run `devin auth login`"
+
+[[app]]
+id = "gemini_cli"
+display_name = "Gemini CLI (sessions, memory, settings)"
+opt_in = true
+detect_paths = ["~/.gemini"]
+capture_files = ["~/.gemini/GEMINI.md", "~/.gemini/settings.json", "~/.gemini/projects.json"]
+capture_globs = ["~/.gemini/tmp/*/logs.json"]
+capture_dirs = ["~/.gemini/tmp", "~/.gemini/history", "~/.gemini/commands", "~/.gemini/skills"]
+exclude_globs = ["**/.gemini/tmp/bin/**"]
+install_hint = "Gemini CLI; then sign in again"
+
+[[app]]
+id = "copilot_cli"
+display_name = "GitHub Copilot CLI (sessions, skills)"
+opt_in = true
+detect_paths = ["~/.copilot"]
+capture_dirs = ["~/.copilot/session-state", "~/.copilot/chats", "~/.copilot/skills", "~/.copilot/agents"]
+install_hint = "GitHub Copilot CLI; then sign in again"
+
+[[app]]
+id = "opencode"
+display_name = "opencode (sessions, settings)"
+opt_in = true
+detect_paths = ["~/.local/share/opencode", "~/.config/opencode"]
+capture_files = ["~/.config/opencode/AGENTS.md"]
+capture_globs = ["~/.config/opencode/opencode.json*", "~/.local/share/opencode/opencode*.db*"]
+capture_dirs = ["~/.local/share/opencode/storage", "~/.config/opencode/agents", "~/.config/opencode/commands", "~/.config/opencode/skills"]
+install_hint = "opencode; then sign in again"
+
+[[app]]
+id = "cursor"
+display_name = "Cursor (agent chats, rules)"
+opt_in = true
+detect_paths = ["~/.cursor"]
+capture_dirs = ["~/.cursor/chats", "~/.cursor/projects", "~/.cursor/rules", "~/.cursor/commands", "~/.cursor/skills"]
+install_hint = "Cursor; then sign in again"

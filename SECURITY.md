@@ -4,4 +4,4 @@ Please report vulnerabilities privately through [GitHub's security advisories](h
 
 Include the Husk version or commit, what an attacker could do, and steps to reproduce with made-up data. Don't send real `.husk` files or keys.
 
-There are no stable releases yet, so only the latest `master` gets fixes. Husk has not had an independent security review.
+Only the newest [release](https://github.com/gmpaliwal07/husk/releases) gets fixes. Husk has not had an independent security review.
