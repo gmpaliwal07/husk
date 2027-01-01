@@ -19,10 +19,13 @@ const DOTFILE_SKIP_DIRS: [&str; 4] = ["node_modules", ".venv", "__pycache__", ".
 /// Cap on entries visited when estimating a single directory's size.
 const SIZE_ENTRY_CAP: usize = 100_000;
 
-const KNOWN_DOTFILES: [&str; 8] = [
+const KNOWN_DOTFILES: [&str; 11] = [
     ".bashrc",
     ".zshrc",
     ".gitconfig",
+    ".config/git/config",
+    ".config/git/ignore",
+    ".config/git/attributes",
     ".ssh/config",
     ".config/nvim",
     ".config/fish",
@@ -359,7 +362,11 @@ fn discover_packages(package_manager: &str) -> PackageSummary {
 
 fn discover_dotfiles(home: &Path, extra: &[PathBuf]) -> Vec<DotfileEntry> {
     let mut paths: Vec<PathBuf> = KNOWN_DOTFILES.iter().map(|rel| home.join(rel)).collect();
-    for p in extra {
+    // Without the global ignore file, private files would show up as untracked after a restore.
+    let ignore = ["config", "--global", "--type=path", "core.excludesFile"];
+    let ignore = git(home, &ignore).map(PathBuf::from);
+    let ignore = ignore.filter(|p| p.is_file() && p.starts_with(home));
+    for p in extra.iter().chain(&ignore) {
         if !paths.contains(p) {
             paths.push(p.clone());
         }

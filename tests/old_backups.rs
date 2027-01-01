@@ -31,8 +31,14 @@ fn a_backup_from_0_1_1_still_verifies_and_opens() {
 
     let identity = keys::load_identity(&paths).unwrap();
     let staging = Staging::create().unwrap();
-    let members =
-        restore::extract(&backup, sections.payload_offset, &identity, &staging.dir).unwrap();
+    let members = restore::extract(
+        &backup,
+        sections.payload_offset,
+        &identity,
+        &staging.dir,
+        &|_| true,
+    )
+    .unwrap();
     let files: BTreeMap<String, Vec<u8>> = members
         .into_iter()
         .filter_map(|m| match m.source {

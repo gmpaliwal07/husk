@@ -885,6 +885,9 @@ impl<W: Write> Archive<W> {
         deleted: Vec<String>,
         warnings: &mut Vec<String>,
     ) -> Result<()> {
+        if let Some(rules) = gitwork::local_excludes(&repo.path) {
+            self.add_bytes(&base.join(gitwork::EXCLUDE_FILE), &rules)?;
+        }
         let tmp = Staging::create()?;
         let only_branch = repo.worktree_of.as_ref().map(|_| repo.branch.as_str());
         match gitwork::capture(
@@ -895,6 +898,7 @@ impl<W: Write> Archive<W> {
         ) {
             Ok((mut work, bundle)) => {
                 work.deleted = deleted;
+                work.status = gitwork::status(&repo.path).ok();
                 self.add_bytes(&base.join(gitwork::REFS_FILE), &serde_json::to_vec(&work)?)?;
                 if let Some(bundle) = bundle {
                     self.add_path(&bundle, &base.join(gitwork::BUNDLE_FILE), warnings)?;
@@ -1211,6 +1215,7 @@ mod tests {
             sections.payload_offset,
             &identity,
             &unpacked.dir,
+            &|_| true,
         )
         .unwrap();
         assert_eq!(members.len(), 1, "the file must not be dropped");

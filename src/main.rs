@@ -19,6 +19,8 @@ Examples:
   husk backup                          choose what to save, then save it
   husk verify backup.husk              check a backup without opening it
   husk restore backup.husk             show the plan, ask, then restore
+  husk restore backup.husk --only ~/app
+                                       restore one repo, file or folder
   husk restore backup.husk --target-root /tmp/try
                                        restore into a separate folder";
 
@@ -61,6 +63,13 @@ enum Command {
         target_root: Option<PathBuf>,
         #[arg(long)]
         skip_packages: bool,
+        /// Restore only this: a path, an app, or packages, dotfiles, repos, compose, env, apps or
+        /// personal. Can be given more than once
+        #[arg(long, value_name = "WHAT")]
+        only: Vec<String>,
+        /// Show what is in the backup and stop
+        #[arg(long)]
+        list: bool,
         #[arg(long, value_name = "KEY")]
         pubkey: Option<String>,
     },
@@ -121,8 +130,25 @@ fn main() -> Result<ExitCode> {
             force,
             target_root,
             skip_packages,
+            only,
+            list,
             pubkey,
-        } => commands::restore::run(&path, force, target_root, skip_packages, pubkey.as_deref())?,
+        } => {
+            let options = husk::archive::restore::Options {
+                target_root,
+                skip_packages,
+            };
+            commands::restore::run(
+                &path,
+                &commands::restore::Args {
+                    force,
+                    pubkey,
+                    only,
+                    list,
+                    options,
+                },
+            )?
+        }
         Command::Keygen { force } => {
             commands::keygen::run(force)?;
             ExitCode::SUCCESS
