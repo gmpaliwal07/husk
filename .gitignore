@@ -9,11 +9,12 @@ recipient.pub
 *.husk-unapplied.patch
 
 # secrets and local config
+.env
+.env.*
 
 # editor / tool state
 .idea/
+.vscode/
 .claude/
 *.swp
 .DS_Store
-config.bat
-node_modules
