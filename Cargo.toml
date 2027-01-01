@@ -20,7 +20,7 @@ walkdir = "2"
 zstd = "0.13"
 tar = "0.4"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-age = "0.10"
+age = "0.13"
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 toml = "1.2"
